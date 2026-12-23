@@ -83,8 +83,8 @@ class CoreIntegrationTest {
           role);
     }
     jdbc.update(
-        "INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('room','017','CLASSROOM','Test"
-            + " block',60),('other','018','CLASSROOM','Test block',60)");
+        "INSERT INTO rooms(id,code,kind,building,capacity,verified) VALUES ('room','017','CLASSROOM','Test"
+            + " block',60,true),('other','018','CLASSROOM','Test block',60,true)");
     jdbc.update("INSERT INTO allocations(user_id,room_id) VALUES ('COORDINATOR','room')");
   }
 

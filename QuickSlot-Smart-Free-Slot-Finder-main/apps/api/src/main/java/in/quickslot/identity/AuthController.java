@@ -47,14 +47,16 @@ public class AuthController {
   }
 
   @PostMapping("/bootstrap")
-  public ResponseEntity<?> bootstrap(@Valid @RequestBody BootstrapInput input) {
+  public ResponseEntity<?> bootstrap(
+      @Valid @RequestBody BootstrapInput input, HttpServletRequest request) {
     return ResponseEntity.ok(
         auth.bootstrapAdmin(
             input.full_name(),
             input.email(),
             input.password(),
             input.employee_id(),
-            input.department()));
+            input.department(),
+            request.getHeader("X-Bootstrap-Token")));
   }
 
   @GetMapping("/me")

@@ -86,12 +86,13 @@ Configure approved account provisioning and club-head verification, confirm room
 
 
 
+terminal 1
+$env:DATABASE_PASSWORD = Read-Host "Enter PostgreSQL password"
 
 Terminal 1 — Backend (Spring Boot)
 cd "C:\Users\priya\OneDrive\Desktop\5th sem\PBL OS+DBMS\quick slot - version V3\QuickSlot-Smart-Free-Slot-Finder-main\apps\api"
 
 .\mvnw.cmd spring-boot:run
-
 
 
 

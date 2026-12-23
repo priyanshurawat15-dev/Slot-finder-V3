@@ -39,10 +39,8 @@ public class ApiAccessConfiguration implements WebMvcConfigurer {
                     request.getMethod().equals("POST")
                         && (path.equals("/api/auth/login")
                             || path.equals("/api/auth/activate")
-                            || path.equals("/api/auth/bootstrap")
-                            || path.startsWith("/api/demo"));
-                boolean publicDemo = path.startsWith("/api/demo");
-                if (!publicRead && !publicPost && !publicDemo) auth.require(request);
+                            || path.equals("/api/auth/bootstrap"));
+                if (!publicRead && !publicPost) auth.require(request);
                 return true;
               }
             })

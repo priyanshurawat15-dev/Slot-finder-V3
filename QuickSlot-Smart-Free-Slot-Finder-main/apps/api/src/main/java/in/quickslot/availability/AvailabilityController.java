@@ -6,6 +6,7 @@ import in.quickslot.shared.ApiException;
 import java.time.*;
 import java.time.temporal.TemporalAdjusters;
 import java.util.*;
+import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -121,7 +122,12 @@ public class AvailabilityController {
   }
 
   @GetMapping("/health")
-  public Map<String, String> health() {
-    return Map.of("status", "ok", "service", "quickslot-api");
+  public ResponseEntity<Map<String, String>> health() {
+    if (availability.isDatabaseHealthy()) {
+      return ResponseEntity.ok(
+          Map.of("status", "ok", "service", "quickslot-api", "database", "up"));
+    }
+    return ResponseEntity.status(503)
+        .body(Map.of("status", "degraded", "service", "quickslot-api", "database", "down"));
   }
 }

@@ -415,4 +415,40 @@ class AccountManagementPhase2Test {
     var audits = jdbc.queryForList("SELECT action FROM audit_events WHERE action='ACCOUNT_CREATED'");
     assertThat(audits).isNotEmpty();
   }
+
+  @Test
+  void roleChangeSyncsUserRolesAndInvalidatesSessions() throws Exception {
+    Login coord = loginRole("COORDINATOR");
+    mvc.perform(get("/api/auth/me").cookie(coord.cookie())).andExpect(status().isOk());
+
+    Login admin = loginRole("ADMIN");
+    mvc.perform(
+            put("/api/admin/accounts/COORDINATOR")
+                .cookie(admin.cookie())
+                .header("X-CSRF-Token", admin.csrf())
+                .contentType("application/json")
+                .content(json.writeValueAsString(Map.of("role", "FACULTY"))))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.role").value("FACULTY"));
+
+    // Active session must be invalidated after role change
+    mvc.perform(get("/api/auth/me").cookie(coord.cookie())).andExpect(status().isUnauthorized());
+
+    // Old COORDINATOR role must be removed from user_roles
+    var roles =
+        jdbc.queryForList("SELECT role FROM user_roles WHERE user_id='COORDINATOR'", String.class);
+    assertThat(roles).containsExactly("FACULTY");
+  }
+
+  @Test
+  void adminCannotDeactivateOwnAccount() throws Exception {
+    Login admin = loginRole("ADMIN");
+    mvc.perform(
+            post("/api/admin/accounts/ADMIN/status")
+                .cookie(admin.cookie())
+                .header("X-CSRF-Token", admin.csrf())
+                .contentType("application/json")
+                .content(json.writeValueAsString(Map.of("status", "DEACTIVATED"))))
+        .andExpect(status().isBadRequest());
+  }
 }

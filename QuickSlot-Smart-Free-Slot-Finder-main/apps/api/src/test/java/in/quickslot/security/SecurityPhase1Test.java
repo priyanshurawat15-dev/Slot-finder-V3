@@ -87,9 +87,9 @@ class SecurityPhase1Test {
     }
 
     jdbc.update(
-        "INSERT INTO rooms(id,code,kind,building,capacity,campus_id,department,active) VALUES "
-            + "('room-101','101','CLASSROOM','Aryabhata Block',60,'gehu-hill-dehradun','CS',true),"
-            + "('room-202','202','CLASSROOM','Aryabhata Block',60,'gehu-hill-dehradun','CS',true)");
+        "INSERT INTO rooms(id,code,kind,building,capacity,campus_id,department,active,verified) VALUES "
+            + "('room-101','101','CLASSROOM','Aryabhata Block',60,'gehu-hill-dehradun','CS',true,true),"
+            + "('room-202','202','CLASSROOM','Aryabhata Block',60,'gehu-hill-dehradun','CS',true,true)");
 
     // Only coordinator is allocated to room-101; nobody is allocated to room-202
     jdbc.update("INSERT INTO allocations(user_id,room_id) VALUES ('COORDINATOR','room-101')");
@@ -353,29 +353,69 @@ class SecurityPhase1Test {
     assertThat(audits).isEqualTo(1);
   }
 
-  // TASK 6: Secure Faculty Timetable Lookup
+  // TASK 6: Secure Faculty Timetable Lookup (Staff Only)
   @Test
-  void facultyTimetableLookupRequiresAuthenticationAndAllowsStudents() throws Exception {
+  void facultyTimetableLookupRequiresStaffRole() throws Exception {
     // 1. Anonymous is rejected with 401
     mvc.perform(get("/api/timetables/teachers")).andExpect(status().isUnauthorized());
     mvc.perform(get("/api/timetables/teachers/fac-1/schedule").param("date", LocalDate.now().toString()))
         .andExpect(status().isUnauthorized());
 
-    // 2. Authenticated student is allowed to view teachers
-    var student = login("STUDENT");
-    mvc.perform(get("/api/timetables/teachers").cookie(student.cookie()))
-        .andExpect(status().isOk())
-        .andExpect(jsonPath("$[0].name").value("Dr. Alok Verma"));
+    // 2. Non-staff roles (STUDENT, CLUB_HEAD) are rejected with 403
+    for (String role : List.of("STUDENT", "CLUB_HEAD")) {
+      var user = login(role);
+      mvc.perform(get("/api/timetables/teachers").cookie(user.cookie()))
+          .andExpect(status().isForbidden());
+      mvc.perform(
+              get("/api/timetables/teachers/fac-1/schedule")
+                  .cookie(user.cookie())
+                  .param("date", LocalDate.now().plusDays(1).toString()))
+          .andExpect(status().isForbidden());
+    }
 
-    // 3. Authenticated student is allowed to view teacher schedule
+    // 3. Staff roles (FACULTY, COORDINATOR, HOD, ADMIN) are allowed
+    for (String role : List.of("FACULTY", "COORDINATOR", "HOD", "ADMIN")) {
+      var staff = login(role);
+      mvc.perform(get("/api/timetables/teachers").cookie(staff.cookie()))
+          .andExpect(status().isOk())
+          .andExpect(jsonPath("$[0].name").value("Dr. Alok Verma"));
+
+      mvc.perform(
+              get("/api/timetables/teachers/fac-1/schedule")
+                  .cookie(staff.cookie())
+                  .param("date", LocalDate.now().plusDays(1).toString()))
+          .andExpect(status().isOk())
+          .andExpect(jsonPath("$.teacher.name").value("Dr. Alok Verma"))
+          .andExpect(jsonPath("$.free_periods").isArray())
+          .andExpect(jsonPath("$.notice").exists());
+    }
+  }
+
+  @Test
+  void demoEndpointsRequireAuthentication() throws Exception {
+    mvc.perform(post("/api/demo/fcfs").contentType("application/json").content("[]"))
+        .andExpect(status().isUnauthorized());
+    mvc.perform(post("/api/demo/concurrency-race"))
+        .andExpect(status().isUnauthorized());
+  }
+
+  @Test
+  void bootstrapEndpointRejectsUnauthenticatedClaimEvenWhenNoAdminExists() throws Exception {
+    jdbc.update("DELETE FROM users WHERE role='ADMIN'");
     mvc.perform(
-            get("/api/timetables/teachers/fac-1/schedule")
-                .cookie(student.cookie())
-                .param("date", LocalDate.now().plusDays(1).toString()))
-        .andExpect(status().isOk())
-        .andExpect(jsonPath("$.teacher.name").value("Dr. Alok Verma"))
-        .andExpect(jsonPath("$.free_periods").isArray())
-        .andExpect(jsonPath("$.notice").exists());
+            post("/api/auth/bootstrap")
+                .contentType("application/json")
+                .content(
+                    json.writeValueAsString(
+                        Map.of(
+                            "full_name", "Attacker Admin",
+                            "email", "attacker@evil.test",
+                            "password", "AttackerPass2026!"))))
+        .andExpect(status().isForbidden());
+
+    Integer adminCount =
+        jdbc.queryForObject("SELECT count(*) FROM users WHERE role='ADMIN'", Integer.class);
+    assertThat(adminCount).isZero();
   }
 
   @TestConfiguration

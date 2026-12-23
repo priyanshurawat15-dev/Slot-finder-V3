@@ -8,7 +8,10 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.contentstream.PDFGraphicsStreamEngine;
 import org.apache.pdfbox.cos.COSName;
@@ -18,6 +21,17 @@ import org.apache.pdfbox.text.PDFTextStripper;
 import org.apache.pdfbox.text.TextPosition;
 
 public final class PdfTimetableAdapter {
+  private static final Pattern COURSE_HEADER =
+      Pattern.compile("Course\\s*Name\\s*:\\s*(.+?)(?=\\s{2,}|Semester\\s*:|$)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern SEMESTER_HEADER =
+      Pattern.compile("Semester\\s*:\\s*([A-Za-z0-9-]+)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern SECTION_HEADER =
+      Pattern.compile("Section\\s*:\\s*([A-Za-z0-9_-]+)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern SUBJECT_CODE_PREFIX =
+      Pattern.compile("^(?:[/*-]+\\s*)?((?:[A-Z]{2,5}\\s*\\d{3}[A-Z0-9()]*)|CEC)\\b\\s*(.*)$");
+  private static final Pattern FACULTY_TITLE_SPLIT =
+      Pattern.compile("\\b((?:Dr|Mr|Ms|Mrs|Prof|Er)\\.\\s+.*)$");
+
   record Glyph(float x, float y, String text) {}
 
   record Line(double x0, double y0, double x1, double y1) {}
@@ -25,6 +39,12 @@ public final class PdfTimetableAdapter {
   public Extraction extract(byte[] content) throws IOException {
     List<Session> sessions = new ArrayList<>();
     List<Issue> issues = new ArrayList<>();
+    Map<String, Map<String, String>> legendsBySection = new LinkedHashMap<>();
+    Set<String> seenSessionKeys = new java.util.LinkedHashSet<>();
+    Set<String> discoveredSections = new java.util.LinkedHashSet<>();
+    String lastCourse = null;
+    String lastSemester = null;
+    String lastSection = null;
     try (var document = Loader.loadPDF(content)) {
       if (document.getNumberOfPages() > 80)
         throw new IllegalArgumentException("PDF exceeds 80 pages");
@@ -51,7 +71,30 @@ public final class PdfTimetableAdapter {
             };
         stripper.setStartPage(number);
         stripper.setEndPage(number);
-        stripper.getText(document);
+        String pageText = stripper.getText(document);
+        String parsedCourse = parseHeader(COURSE_HEADER, pageText);
+        if (parsedCourse != null) lastCourse = parsedCourse;
+        String parsedSemester = parseHeader(SEMESTER_HEADER, pageText);
+        if (parsedSemester != null) lastSemester = parsedSemester;
+        String parsedSection = parseHeader(SECTION_HEADER, pageText);
+        if (parsedSection != null) lastSection = parsedSection;
+
+        String pageCourse = parsedCourse != null ? parsedCourse : lastCourse;
+        String pageSemester = parsedSemester != null ? parsedSemester : lastSemester;
+        String pageSection = parsedSection != null ? parsedSection : lastSection;
+        if (pageSection != null && !pageSection.isBlank()) {
+          discoveredSections.add(pageSection);
+        }
+
+        String sectionKey =
+            (pageCourse != null ? pageCourse : "")
+                + "|"
+                + (pageSemester != null ? pageSemester : "")
+                + "|"
+                + (pageSection != null ? pageSection : "PAGE-" + number);
+        Map<String, String> sectionLegend =
+            legendsBySection.computeIfAbsent(sectionKey, k -> new LinkedHashMap<>());
+        sectionLegend.putAll(parseLegendFaculty(pageText));
         var geometry = new Geometry(page);
         geometry.processPage(page);
         double width = page.getCropBox().getWidth();
@@ -112,6 +155,23 @@ public final class PdfTimetableAdapter {
                   && !verticalAt(geometry.lines, columns.get(end), rowMiddle)) end++;
               String raw = text(glyphs, columns.get(column), rowTop, columns.get(end), rowBottom);
               if (!raw.isBlank()) {
+                String subjectLine = raw.lines().findFirst().orElse(raw).strip();
+                String startClock = TimeColumns.clock(times.get(column - 1)[0]);
+                String endClock = TimeColumns.clock(times.get(end - 2)[1]);
+                String dedupeKey =
+                    sectionKey
+                        + "|"
+                        + day
+                        + "|"
+                        + startClock
+                        + "|"
+                        + endClock
+                        + "|"
+                        + raw.replaceAll("\\s+", " ").strip();
+                if (!seenSessionKeys.add(dedupeKey)) {
+                  column = end;
+                  continue;
+                }
                 Map<String, Object> source = new LinkedHashMap<>();
                 source.put("page", number);
                 source.put("row", rowIndex);
@@ -119,13 +179,23 @@ public final class PdfTimetableAdapter {
                 source.put(
                     "bbox", List.of(columns.get(column), rowTop, columns.get(end), rowBottom));
                 source.put("text", raw);
+                source.put("section_key", sectionKey);
+                if (pageCourse != null) {
+                  source.put("course", pageCourse);
+                }
+                if (pageSemester != null) {
+                  source.put("semester", pageSemester);
+                }
+                if (pageSection != null) {
+                  source.put("section", pageSection);
+                }
                 var entry =
                     new Session(
                         day,
-                        TimeColumns.clock(times.get(column - 1)[0]),
-                        TimeColumns.clock(times.get(end - 2)[1]),
+                        startClock,
+                        endClock,
                         null,
-                        raw.lines().findFirst().orElse(raw),
+                        subjectLine,
                         List.of(),
                         source);
                 sessions.add(entry);
@@ -160,7 +230,64 @@ public final class PdfTimetableAdapter {
                   null));
       }
     }
-    return new Extraction(sessions, issues, Map.of());
+    // Second pass: attach per-section legend faculty hints so multi-page sections resolve even if the legend is on another page of the same section
+    for (var entry : sessions) {
+      Object skObj = entry.source().get("section_key");
+      if (skObj != null) {
+        Map<String, String> legend = legendsBySection.get(String.valueOf(skObj));
+        if (legend != null) {
+          String hint = legend.get(normalizeSubjectKey(entry.subject()));
+          if (hint != null) {
+            entry.source().put("faculty_hint", hint);
+          }
+        }
+        entry.source().remove("section_key");
+      }
+    }
+    Map<String, String> metadata = new LinkedHashMap<>();
+    if (lastCourse != null) metadata.put("Course Name", lastCourse);
+    if (lastSemester != null) metadata.put("Semester", lastSemester);
+    if (!discoveredSections.isEmpty()) metadata.put("Sections", String.join(", ", discoveredSections));
+    return new Extraction(sessions, issues, metadata);
+  }
+
+  private static String parseHeader(Pattern pattern, String pageText) {
+    if (pageText == null) return null;
+    var matcher = pattern.matcher(pageText);
+    return matcher.find() ? matcher.group(1).strip() : null;
+  }
+
+  private static String normalizeSubjectKey(String raw) {
+    if (raw == null) return "";
+    return raw.strip().toUpperCase(Locale.ROOT).replaceAll("[()]", "").replaceAll("\\s+", " ");
+  }
+
+  private static Map<String, String> parseLegendFaculty(String pageText) {
+    Map<String, String> result = new LinkedHashMap<>();
+    if (pageText == null) return result;
+    boolean inLegend = false;
+    for (String rawLine : pageText.split("\\R")) {
+      String line = rawLine.strip();
+      if (line.isEmpty()) continue;
+      String upper = line.toUpperCase(Locale.ROOT);
+      if (upper.contains("SUBJECT CODE") && upper.contains("FACULTY")) {
+        inLegend = true;
+        continue;
+      }
+      if (!inLegend) continue;
+      if (upper.startsWith("CLASS CO-ORDINATOR") || upper.startsWith("CLASS COORDINATOR")) {
+        break;
+      }
+      var codeMatcher = SUBJECT_CODE_PREFIX.matcher(line);
+      if (!codeMatcher.find()) continue;
+      String code = normalizeSubjectKey(codeMatcher.group(1));
+      String rest = codeMatcher.group(2).strip();
+      var facMatcher = FACULTY_TITLE_SPLIT.matcher(rest);
+      if (facMatcher.find()) {
+        result.put(code, facMatcher.group(1).strip());
+      }
+    }
+    return result;
   }
 
   private static List<Line> joinedHorizontal(List<Line> segments) {

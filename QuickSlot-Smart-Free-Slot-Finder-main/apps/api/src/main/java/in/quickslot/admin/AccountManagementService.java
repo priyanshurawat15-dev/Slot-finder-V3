@@ -351,6 +351,11 @@ public class AccountManagementService {
       throw new ApiException(422, "Invalid role: " + primaryRole);
     }
 
+    String oldRole = oldUser.get("role") != null ? oldUser.get("role").toString() : "";
+    String oldDept = oldUser.get("department") != null ? oldUser.get("department").toString() : "";
+    boolean roleChanged = !primaryRole.equals(oldRole);
+    boolean deptChanged = !department.equals(oldDept);
+
     jdbc.update(
         "UPDATE users SET full_name=?, employee_id=?, department=?, role=?, updated_at=now() WHERE id=?",
         fullName,
@@ -359,14 +364,24 @@ public class AccountManagementService {
         primaryRole,
         userId);
 
-    if (input.roles() != null && !input.roles().isEmpty()) {
+    if ((input.roles() != null && !input.roles().isEmpty()) || roleChanged || deptChanged) {
       Set<String> newRoles = new LinkedHashSet<>();
       newRoles.add(primaryRole);
-      for (String r : input.roles()) {
-        if (r != null && !r.isBlank()) {
-          String normalized = r.strip().toUpperCase(Locale.ROOT);
-          if (validRoles.contains(normalized)) {
+      if (input.roles() != null && !input.roles().isEmpty()) {
+        for (String r : input.roles()) {
+          if (r != null && !r.isBlank()) {
+            String normalized = r.strip().toUpperCase(Locale.ROOT);
+            if (!validRoles.contains(normalized)) {
+              throw new ApiException(422, "Invalid role: " + normalized);
+            }
             newRoles.add(normalized);
+          }
+        }
+      } else {
+        for (String existingRole :
+            jdbc.queryForList("SELECT role FROM user_roles WHERE user_id=?", String.class, userId)) {
+          if (!roleChanged || !existingRole.equals(oldRole)) {
+            newRoles.add(existingRole);
           }
         }
       }
@@ -513,6 +528,8 @@ public class AccountManagementService {
         UUID.randomUUID().toString(),
         userId,
         dept);
+
+    auth.invalidateUserSessions(userId);
 
     audit.record(
         admin,

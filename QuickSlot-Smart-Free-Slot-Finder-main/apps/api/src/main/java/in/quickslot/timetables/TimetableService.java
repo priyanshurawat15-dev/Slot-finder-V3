@@ -205,17 +205,38 @@ public class TimetableService implements TimetableLookup {
     } catch (IOException | RuntimeException error) {
       throw new ApiException(422, "Timetable extraction failed: " + error.getMessage());
     }
+    var roomCandidates =
+        jdbc.query(
+            "SELECT id, code, kind FROM rooms WHERE campus_id=? AND active",
+            (row, index) ->
+                new TimetableAutoMapper.RoomCandidate(
+                    row.getString("id"), row.getString("code"), row.getString("kind")),
+            user.campusId());
+    var facultyCandidates =
+        jdbc.query(
+            "SELECT tf.id, tf.name, COALESCE(fam.status, 'UNMAPPED') AS status "
+                + "FROM timetable_faculty tf "
+                + "LEFT JOIN faculty_account_mappings fam ON fam.timetable_faculty_id = tf.id "
+                + "WHERE tf.campus_id=?",
+            (row, index) ->
+                new TimetableAutoMapper.FacultyCandidate(
+                    row.getString("id"), row.getString("name"), row.getString("status")),
+            user.campusId());
+    extracted = TimetableAutoMapper.apply(extracted, roomCandidates, facultyCandidates);
     var issues = new ArrayList<>(extracted.issues());
     if (!extracted.metadata().isEmpty()) {
-      if (!user.campusId().equals(extracted.metadata().get("Campus ID")))
+      if (extracted.metadata().containsKey("Campus ID")
+          && !user.campusId().equals(extracted.metadata().get("Campus ID")))
         issues.add(
             issue(
                 "CAMPUS_MISMATCH",
                 "Confirm campus metadata against this revision",
                 Map.of(),
                 null));
-      if (!from.toString().equals(extracted.metadata().get("Valid from"))
-          || !until.toString().equals(extracted.metadata().get("Valid until")))
+      if ((extracted.metadata().containsKey("Valid from")
+              && !from.toString().equals(extracted.metadata().get("Valid from")))
+          || (extracted.metadata().containsKey("Valid until")
+              && !until.toString().equals(extracted.metadata().get("Valid until"))))
         issues.add(
             issue(
                 "DATES_MISMATCH", "Confirm document dates against revision dates", Map.of(), null));
@@ -512,6 +533,13 @@ public class TimetableService implements TimetableLookup {
     return gA.equalsIgnoreCase(gB);
   }
 
+  public static boolean isSameCohort(String scopeKeyA, String scopeKeyB) {
+    if (scopeKeyA == null || scopeKeyB == null) return false;
+    String a = scopeKeyA.strip().replaceAll("\\s+", " ");
+    String b = scopeKeyB.strip().replaceAll("\\s+", " ");
+    return !a.isEmpty() && a.equalsIgnoreCase(b);
+  }
+
   public static boolean isSectionConflict(Session a, Session b) {
     if (!isSameSection(a.section(), b.section())) return false;
     return areGroupsConflicting(a.group(), b.group());
@@ -655,6 +683,26 @@ public class TimetableService implements TimetableLookup {
                 }
               }
             }
+            if (isSameCohort(revision.scopeKey(), other.scopeKey())
+                && isSectionConflict(entry, candidate)) {
+              throw new ApiException(
+                  409,
+                  "Timetable conflicts with another published scope ('"
+                      + other.scopeKey()
+                      + "') for section '"
+                      + entry.section().strip()
+                      + "' on weekday "
+                      + entry.weekday()
+                      + " ("
+                      + entry.startTime()
+                      + "-"
+                      + entry.endTime()
+                      + "): '"
+                      + entry.subject()
+                      + "' conflicts with '"
+                      + candidate.subject()
+                      + "'");
+            }
           }
         }
       }
@@ -749,6 +797,21 @@ public class TimetableService implements TimetableLookup {
   @Override
   public boolean covered(String roomId, LocalDate date) {
     return active(date).stream().anyMatch(revision -> revision.coverageRoomIds().contains(roomId));
+  }
+
+  @Override
+  public boolean isFacultyBusy(String facultyId, LocalDate date, LocalTime start, LocalTime end) {
+    if (facultyId == null || facultyId.isBlank()) return false;
+    int weekday = date.getDayOfWeek().getValue() - 1;
+    return active(date).stream()
+        .flatMap(revision -> revision.sessions().stream())
+        .anyMatch(
+            entry ->
+                entry.weekday() == weekday
+                    && entry.facultyIds() != null
+                    && entry.facultyIds().contains(facultyId)
+                    && LocalTime.parse(entry.startTime()).isBefore(end)
+                    && LocalTime.parse(entry.endTime()).isAfter(start));
   }
 
   public List<Map<String, Object>> teachers(AuthenticatedUser user) {

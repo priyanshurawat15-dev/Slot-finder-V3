@@ -154,7 +154,13 @@ class TimetableIntegrationTest {
     String schedule = teachers + "/F001/schedule";
     mvc.perform(get(teachers)).andExpect(status().isUnauthorized());
     mvc.perform(get(schedule).param("date", "2026-10-05")).andExpect(status().isUnauthorized());
-    for (String role : List.of("STUDENT", "CLUB_HEAD", "FACULTY", "COORDINATOR", "HOD", "ADMIN")) {
+    for (String role : List.of("STUDENT", "CLUB_HEAD")) {
+      var cookie = sessionFor(role, "gehu-hill-dehradun");
+      mvc.perform(get(teachers).cookie(cookie)).andExpect(status().isForbidden());
+      mvc.perform(get(schedule).param("date", "2026-10-05").cookie(cookie))
+          .andExpect(status().isForbidden());
+    }
+    for (String role : List.of("FACULTY", "COORDINATOR", "HOD", "ADMIN")) {
       var cookie = sessionFor(role, "gehu-hill-dehradun");
       mvc.perform(get(teachers).cookie(cookie))
           .andExpect(status().isOk())
@@ -1244,5 +1250,99 @@ class TimetableIntegrationTest {
     service.review(id2, new TimetableService.Review(0, List.of(s2), List.of("room-2"), true), admin);
     var pubResult = service.publish(id2, 1, admin);
     assertThat(pubResult.get("status")).isEqualTo("PUBLISHED");
+  }
+
+  @Test
+  void combinedMultiSectionSemesterVPdfUploadReviewPublishAndAvailability() throws Exception {
+    java.nio.file.Path root = java.nio.file.Path.of("").toAbsolutePath();
+    while (root != null && !java.nio.file.Files.isDirectory(root.resolve("data/sources/gehu-dehradun"))) {
+      root = root.getParent();
+    }
+    assertThat(root).isNotNull();
+    byte[] pdfBytes =
+        java.nio.file.Files.readAllBytes(
+            root.resolve("data/sources/gehu-dehradun/B.Tech-C.S.E-V-TT-2.pdf"));
+
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-106','106','LT','Main',120)");
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-224','224','LT','Main',120)");
+    service.addFaculty("fac-himanshu", "Mr. Himanshu Namdev", admin);
+    service.addFaculty("fac-aashish", "Dr. Aashish Garg", admin);
+
+    var from = LocalDate.of(2026, 7, 1);
+    var until = LocalDate.of(2026, 12, 31);
+    var uploaded =
+        service.upload(admin, "B.Tech-C.S.E-V-TT-2.pdf", pdfBytes, "BTECH-CSE-V", from, until, List.of());
+    String draftId = uploaded.get("id").toString();
+
+    // Reload from PostgreSQL and verify sessions, sections, metadata, roomId, facultyIds, and faculty_hint
+    var reloaded = service.detail(draftId, admin);
+    assertThat(reloaded.get("status")).isEqualTo("DRAFT");
+    @SuppressWarnings("unchecked")
+    var sessions = (List<ImportData.Session>) reloaded.get("sessions");
+    assertThat(sessions).hasSize(455);
+    assertThat(sessions).allSatisfy(s -> {
+      assertThat(s.section()).isNotBlank();
+      assertThat(s.source().get("course")).isEqualTo("B.Tech C.S.E");
+      assertThat(s.source().get("semester")).isEqualTo("V");
+    });
+
+    var a1Tcs504 =
+        sessions.stream()
+            .filter(s -> "A1".equals(s.section()) && "TCS 504".equals(s.subject()))
+            .toList();
+    assertThat(a1Tcs504).hasSize(3);
+    assertThat(a1Tcs504)
+        .extracting(ImportData.Session::roomId)
+        .containsExactlyInAnyOrder("r-224", "r-224", "r-106");
+    assertThat(a1Tcs504)
+        .allSatisfy(
+            s -> {
+              assertThat(s.facultyIds()).containsExactly("fac-himanshu");
+              assertThat(s.source().get("faculty_hint")).isEqualTo("Mr. Himanshu Namdev");
+            });
+
+    // Review & publish clean subset (including manual correction of another section's session)
+    var a2First =
+        sessions.stream()
+            .filter(s -> "A2".equals(s.section()) && s.roomId() != null)
+            .findFirst()
+            .orElseThrow();
+    var a2Corrected =
+        new ImportData.Session(
+            a2First.id(),
+            a2First.weekday(),
+            a2First.startTime(),
+            a2First.endTime(),
+            "room",
+            "TCS 502",
+            List.of("fac-aashish"),
+            "A2",
+            a2First.group(),
+            a2First.source());
+
+    List<ImportData.Session> reviewedList = new java.util.ArrayList<>(a1Tcs504);
+    reviewedList.add(a2Corrected);
+
+    service.review(
+        draftId,
+        new TimetableService.Review(0, reviewedList, List.of("room", "r-106", "r-224"), true),
+        admin);
+    var published = service.publish(draftId, 1, admin);
+    assertThat(published.get("status")).isEqualTo("PUBLISHED");
+
+    // Verify availability and teacher schedule reflect published sessions
+    LocalDate monday = LocalDate.of(2026, 7, 13);
+    assertThat(service.covered("r-224", monday)).isTrue();
+    assertThat(service.busy("r-224", monday))
+        .anyMatch(b -> "11:05".equals(b.startTime()) && "12:00".equals(b.endTime()));
+    assertThat(service.isFacultyBusy("fac-himanshu", monday, java.time.LocalTime.of(11, 5), java.time.LocalTime.of(12, 0)))
+        .isTrue();
+
+    // Re-upload creates a new draft revision without overwriting the published window
+    var secondDraft =
+        service.upload(admin, "B.Tech-C.S.E-V-TT-2.pdf", pdfBytes, "BTECH-CSE-V", from, until, List.of());
+    assertThat(secondDraft.get("id")).isNotEqualTo(draftId);
+    assertThat(secondDraft.get("status")).isEqualTo("DRAFT");
+    assertThat(service.covered("r-224", monday)).isTrue();
   }
 }

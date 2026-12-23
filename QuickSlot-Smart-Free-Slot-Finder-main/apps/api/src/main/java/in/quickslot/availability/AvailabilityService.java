@@ -76,6 +76,27 @@ public class AvailabilityService {
     return Optional.empty();
   }
 
+  public static boolean isPhysicallyVerified(Room room) {
+    return room != null
+        && room.verified()
+        && room.capacity() != null
+        && room.capacity() > 0
+        && room.building() != null
+        && !room.building().isBlank();
+  }
+
+  private boolean isPhysicallyVerified(String roomId) {
+    var rows =
+        jdbc.queryForList(
+            "SELECT verified, capacity, building FROM rooms WHERE id=?", roomId);
+    if (rows.isEmpty()) return false;
+    var row = rows.get(0);
+    boolean verified = Boolean.TRUE.equals(row.get("verified"));
+    Integer capacity = row.get("capacity") instanceof Number n ? n.intValue() : null;
+    String building = row.get("building") != null ? row.get("building").toString() : "";
+    return verified && capacity != null && capacity > 0 && !building.isBlank();
+  }
+
   public String state(String roomId, LocalDate date, LocalTime start, LocalTime end) {
     if (activeClosureReason(roomId, date, start, end).isPresent()) {
       return "CLOSED";
@@ -87,6 +108,9 @@ public class AvailabilityService {
                     && LocalTime.parse(i.startTime()).isBefore(end)
                     && LocalTime.parse(i.endTime()).isAfter(start))) {
       return "OCCUPIED";
+    }
+    if (!isPhysicallyVerified(roomId)) {
+      return "UNKNOWN";
     }
     var lookup = timetables.getIfAvailable();
     return lookup != null && lookup.covered(roomId, date) ? "AVAILABLE" : "UNKNOWN";
@@ -110,6 +134,9 @@ public class AvailabilityService {
       if (occupied) {
         state = "OCCUPIED";
         reason = "A scheduled class or confirmed booking overlaps this time.";
+      } else if (!isPhysicallyVerified(room)) {
+        state = "UNKNOWN";
+        reason = "Room physical details and capacity have not yet been verified.";
       } else {
         var lookup = timetables.getIfAvailable();
         if (lookup != null && lookup.covered(room.id(), date)) {
@@ -125,6 +152,20 @@ public class AvailabilityService {
     output.put("reason", reason);
     output.put("busy_intervals", busy(room.id(), date));
     return output;
+  }
+
+  public boolean isFacultyBusy(String facultyId, LocalDate date, LocalTime start, LocalTime end) {
+    var lookup = timetables.getIfAvailable();
+    return lookup != null && lookup.isFacultyBusy(facultyId, date, start, end);
+  }
+
+  public boolean isDatabaseHealthy() {
+    try {
+      Integer result = jdbc.queryForObject("SELECT 1", Integer.class);
+      return Integer.valueOf(1).equals(result);
+    } catch (Exception ignored) {
+      return false;
+    }
   }
 
   public static final LocalTime OPERATING_HOURS_START = LocalTime.of(8, 0);
