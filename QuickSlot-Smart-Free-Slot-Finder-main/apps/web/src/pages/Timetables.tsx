@@ -54,6 +54,7 @@ export function Timetables() {
   const open = async (id: string) => {
     setBusy(true);
     setError(null);
+    setSuccess("");
     setAcknowledge(false);
     try {
       const detail = await api.version(id);
@@ -94,6 +95,7 @@ export function Timetables() {
     if (!selected) return;
     setBusy(true);
     setError(null);
+    setSuccess("");
     try {
       const result = await api.review(
         selected.id,
@@ -117,6 +119,7 @@ export function Timetables() {
     if (!selected) return;
     setBusy(true);
     setError(null);
+    setSuccess("");
     try {
       const result = await api.publish(
         selected.id,
@@ -138,6 +141,16 @@ export function Timetables() {
     setSessions((current) =>
       current.map((session, i) =>
         i === index ? { ...session, ...patch } : session,
+      ),
+    );
+    setAcknowledge(false);
+    setDirty(true);
+  };
+  const bulkUpdate = (indices: number[], patch: Partial<ImportSession>) => {
+    const indexSet = new Set(indices);
+    setSessions((current) =>
+      current.map((session, i) =>
+        indexSet.has(i) ? { ...session, ...patch } : session,
       ),
     );
     setAcknowledge(false);
@@ -188,13 +201,19 @@ export function Timetables() {
           </Notice>
           {!!selected.issues?.length && (
             <div className="issue-list">
-              <h3>Resolve before publication</h3>
-              {selected.issues.map((issue, i) => (
+              <h3>Resolve before publication ({selected.issues.length})</h3>
+              {selected.issues.slice(0, 10).map((issue, i) => (
                 <p key={i}>
                   <strong>{issue.code.replaceAll("_", " ")}</strong>{" "}
                   {issue.message}
                 </p>
               ))}
+              {selected.issues.length > 10 && (
+                <p>
+                  …and {selected.issues.length - 10} more review items in the
+                  session table below.
+                </p>
+              )}
             </div>
           )}
           <FacultyDirectory
@@ -209,6 +228,7 @@ export function Timetables() {
             faculty={faculty}
             editable={selected.status !== "PUBLISHED"}
             update={update}
+            onBulkUpdate={bulkUpdate}
             onRemove={(index) => {
               setSessions((current) => current.filter((_, i) => i !== index));
               setAcknowledge(false);

@@ -3,9 +3,11 @@ package in.quickslot.demo;
 import in.quickslot.demo.OsDemoService.*;
 import java.util.List;
 import java.util.Map;
+import org.springframework.context.annotation.Profile;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
+@Profile("!production")
 @RequestMapping("/api/demo")
 public class OsDemoController {
   private final OsDemoService demoService;

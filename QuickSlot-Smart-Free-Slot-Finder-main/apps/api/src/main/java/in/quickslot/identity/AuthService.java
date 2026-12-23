@@ -30,12 +30,17 @@ public class AuthService {
   public static final String COOKIE = "quickslot_session";
   private final JdbcTemplate jdbc;
   private final boolean secure;
+  private final String bootstrapToken;
   private final SecureRandom random = new SecureRandom();
   private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
 
-  public AuthService(JdbcTemplate jdbc, @Value("${quickslot.cookie-secure:true}") boolean secure) {
+  public AuthService(
+      JdbcTemplate jdbc,
+      @Value("${quickslot.cookie-secure:true}") boolean secure,
+      @Value("${quickslot.bootstrap-token:}") String bootstrapToken) {
     this.jdbc = jdbc;
     this.secure = secure;
+    this.bootstrapToken = bootstrapToken != null ? bootstrapToken.trim() : "";
   }
 
   public record LoginResult(AuthenticatedUser user, String csrfToken, String cookie) {}
@@ -284,7 +289,22 @@ public class AuthService {
 
   @Transactional
   public Map<String, Object> bootstrapAdmin(
-      String fullName, String email, String password, String employeeId, String department) {
+      String fullName,
+      String email,
+      String password,
+      String employeeId,
+      String department,
+      String providedToken) {
+    if (bootstrapToken.isBlank()) {
+      throw new ApiException(
+          403, "Bootstrap endpoint is disabled. Use environment-based admin provisioning.");
+    }
+    if (providedToken == null
+        || !MessageDigest.isEqual(
+            providedToken.trim().getBytes(StandardCharsets.UTF_8),
+            bootstrapToken.getBytes(StandardCharsets.UTF_8))) {
+      throw new ApiException(403, "Invalid or missing bootstrap token.");
+    }
     Integer existingAdmins =
         jdbc.queryForObject(
             "SELECT count(*) FROM users WHERE role='ADMIN' AND active", Integer.class);

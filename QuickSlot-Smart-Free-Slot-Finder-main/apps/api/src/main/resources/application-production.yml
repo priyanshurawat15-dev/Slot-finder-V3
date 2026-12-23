@@ -1,0 +1,12 @@
+spring:
+  datasource:
+    password: ${DATABASE_PASSWORD}
+
+logging:
+  level:
+    root: INFO
+    in.quickslot: INFO
+    org.springframework.web: WARN
+    org.springframework.security: WARN
+    org.flywaydb: INFO
+    com.zaxxer.hikari: INFO

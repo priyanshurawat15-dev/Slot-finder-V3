@@ -5,11 +5,15 @@ __pycache__/
 .pytest_cache/
 *.pyc
 .env
+.env.*
+!.env.example
+!apps/web/.env.example
 *.db
 *.sqlite3
 .playwright/
 
 uploads/
+backups/
 coverage/
 
 

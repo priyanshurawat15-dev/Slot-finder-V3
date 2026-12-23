@@ -9,6 +9,7 @@ import in.quickslot.inventory.RoomRepository;
 import in.quickslot.shared.*;
 import java.time.*;
 import java.util.*;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -175,6 +176,14 @@ public class RequestService {
     }
   }
 
+  private static String scopedIdempotencyKey(String prefix, String rawKey) {
+    if (rawKey == null) return null;
+    if (rawKey.isBlank() || rawKey.length() > 140) {
+      throw new ApiException(422, "Invalid idempotency key.");
+    }
+    return prefix + rawKey;
+  }
+
   private Optional<String> repeated(AuthenticatedUser user, String key, String fingerprint) {
     if (key == null) return Optional.empty();
     if (key.length() > 150 || key.isBlank())
@@ -219,6 +228,48 @@ public class RequestService {
         message);
   }
 
+  private void ensureNoRequesterConflict(
+      String requesterId,
+      LocalDate date,
+      LocalTime startTime,
+      LocalTime endTime,
+      String excludeRequestId) {
+    var overlappingApproved =
+        excludeRequestId == null
+            ? jdbc.queryForList(
+                "SELECT id FROM booking_requests WHERE requester_id=? AND status='APPROVED' "
+                    + "AND date=? AND start_time < ? AND end_time > ? LIMIT 1",
+                String.class,
+                requesterId,
+                date,
+                endTime,
+                startTime)
+            : jdbc.queryForList(
+                "SELECT id FROM booking_requests WHERE requester_id=? AND status='APPROVED' "
+                    + "AND date=? AND start_time < ? AND end_time > ? AND id<>? LIMIT 1",
+                String.class,
+                requesterId,
+                date,
+                endTime,
+                startTime,
+                excludeRequestId);
+    if (!overlappingApproved.isEmpty()) {
+      throw new ApiException(
+          409, "Requester already has an approved booking during this time window.");
+    }
+    var mappedFacultyIds =
+        jdbc.queryForList(
+            "SELECT timetable_faculty_id FROM faculty_account_mappings WHERE user_id=? AND status='MAPPED'",
+            String.class,
+            requesterId);
+    for (String facId : mappedFacultyIds) {
+      if (availability.isFacultyBusy(facId, date, startTime, endTime)) {
+        throw new ApiException(
+            409, "Faculty member is already scheduled for a class during this time window.");
+      }
+    }
+  }
+
   @Transactional
   public Map<String, ?> submit(AuthenticatedUser user, RequestInput input, String rawKey) {
     if (user.roles().contains("STUDENT") && user.roles().size() == 1)
@@ -244,21 +295,29 @@ public class RequestService {
     Room room = rooms.get(input.roomId());
     if (!room.active() || !room.campusId().equals(user.campusId()))
       throw new ApiException(404, "Room not found.");
-    if (room.capacity() != null && input.attendance() > room.capacity())
+    if (!AvailabilityService.isPhysicallyVerified(room))
+      throw new ApiException(
+          422, "Room physical details and capacity must be verified before booking.");
+    if (input.attendance() > room.capacity())
       throw new ApiException(422, "Attendance exceeds room capacity.");
 
-    OffsetDateTime reqStart = input.date().atTime(input.startTime()).atZone(AvailabilityService.INDIA).toOffsetDateTime();
-    OffsetDateTime reqEnd = input.date().atTime(input.endTime()).atZone(AvailabilityService.INDIA).toOffsetDateTime();
-    var activeClosures = jdbc.queryForList(
-        "SELECT reason FROM room_closures WHERE room_id=? AND active=true "
-            + "AND starts_at < ? AND (ends_at IS NULL OR ends_at > ?) LIMIT 1",
-        room.id(),
-        reqEnd,
-        reqStart);
-    if (!activeClosures.isEmpty()) {
-      String reason = (String) activeClosures.get(0).get("reason");
-      throw new ApiException(409, "The room is closed during this time window: " + reason);
+    var closureReason =
+        availability.activeClosureReason(
+            room.id(), input.date(), input.startTime(), input.endTime());
+    if (closureReason.isPresent()) {
+      throw new ApiException(
+          409, "The room is closed during this time window: " + closureReason.get());
     }
+    String slotState =
+        availability.state(room.id(), input.date(), input.startTime(), input.endTime());
+    if ("CLOSED".equals(slotState)) {
+      throw new ApiException(409, "The room is closed during this time window.");
+    }
+    if ("OCCUPIED".equals(slotState)) {
+      throw new ApiException(409, "The room is occupied or booked during this time window.");
+    }
+    ensureNoRequesterConflict(
+        user.id(), input.date(), input.startTime(), input.endTime(), null);
 
     // Validate Club Head and Club ID
     String clubId = input.clubId() != null && !input.clubId().isBlank() ? input.clubId().strip() : null;
@@ -297,7 +356,7 @@ public class RequestService {
     }
 
     lock.acquire();
-    String key = rawKey == null ? null : "submit:" + rawKey;
+    String key = scopedIdempotencyKey("submit:", rawKey);
     String fingerprint = fingerprint(input);
     var repeated = repeated(user, key, fingerprint);
     if (repeated.isPresent()) return view(requests.get(repeated.get(), false));
@@ -343,7 +402,7 @@ public class RequestService {
     Room room = rooms.get(item.roomId());
     boolean owner = item.requesterId().equals(user.id());
     boolean authority = canDecide(user, room);
-    String key = rawKey == null ? null : "decision:" + rawKey;
+    String key = scopedIdempotencyKey("decision:", rawKey);
     String fingerprint = fingerprint(List.of(id, action, reason));
     var repeated = repeated(user, key, fingerprint);
     if (repeated.isPresent()) return view(requests.get(repeated.get(), false));
@@ -357,6 +416,8 @@ public class RequestService {
         throw new ApiException(403, "Forwarded requests require HOD decision for the room's department.");
       if (item.status().equals("PENDING") && !isAllocated(user, room))
         throw new ApiException(403, "Normal pending requests must be reviewed by the allocated venue coordinator.");
+      if (action.equals("forward") && !item.status().equals("PENDING"))
+        throw new ApiException(409, "Only pending requests may be forwarded.");
       if (action.equals("forward") && (!user.hasRole("COORDINATOR") || !isAllocated(user, room)))
         throw new ApiException(403, "Only the responsible coordinator may forward.");
       if (Set.of("reject", "forward").contains(action) && reason.isBlank())
@@ -375,7 +436,7 @@ public class RequestService {
 
     boolean isUnknownOverride = false;
     if (action.equals("approve")) {
-      if (room.capacity() == null)
+      if (!AvailabilityService.isPhysicallyVerified(room))
         throw new ApiException(409, "Room capacity must be verified before approval.");
       if (!room.active() || item.attendance() > room.capacity())
         throw new ApiException(409, "Room is inactive or capacity has changed.");
@@ -411,15 +472,22 @@ public class RequestService {
         }
         isUnknownOverride = true;
       }
-      jdbc.update(
-          "INSERT INTO occupancies(id,room_id,starts_at,ends_at,kind,source_id) VALUES"
-              + " (?,?,?,?,?,?)",
-          UUID.randomUUID().toString(),
-          room.id(),
-          item.date().atTime(item.startTime()).atZone(AvailabilityService.INDIA).toOffsetDateTime(),
-          item.date().atTime(item.endTime()).atZone(AvailabilityService.INDIA).toOffsetDateTime(),
-          "BOOKING",
-          id);
+      ensureNoRequesterConflict(
+          item.requesterId(), item.date(), item.startTime(), item.endTime(), id);
+      try {
+        jdbc.update(
+            "INSERT INTO occupancies(id,room_id,starts_at,ends_at,kind,source_id) VALUES"
+                + " (?,?,?,?,?,?)",
+            UUID.randomUUID().toString(),
+            room.id(),
+            item.date().atTime(item.startTime()).atZone(AvailabilityService.INDIA).toOffsetDateTime(),
+            item.date().atTime(item.endTime()).atZone(AvailabilityService.INDIA).toOffsetDateTime(),
+            "BOOKING",
+            id);
+      } catch (DataIntegrityViolationException conflict) {
+        throw new ApiException(
+            409, "The room is occupied or booked during this time window.");
+      }
     }
     if (action.equals("forward")) {
       var hods = jdbc.query(

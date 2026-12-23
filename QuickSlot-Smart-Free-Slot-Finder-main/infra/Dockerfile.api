@@ -9,5 +9,5 @@ WORKDIR /app
 RUN groupadd --system quickslot && useradd --system --gid quickslot quickslot
 COPY --from=build /workspace/target/quickslot-api-0.1.0.jar /app/quickslot.jar
 USER quickslot
-EXPOSE 8000
+EXPOSE 8081
 ENTRYPOINT ["java", "-jar", "/app/quickslot.jar"]

@@ -99,10 +99,10 @@ class BookingWorkflowPhase3Test {
 
     // Setup rooms
     jdbc.update(
-        "INSERT INTO rooms(id,code,kind,building,capacity,campus_id,department,active) VALUES "
-            + "('room-101','101','CLASSROOM','Aryabhata Block',60,'gehu-hill-dehradun','CS',true),"
-            + "('room-202','202','CLASSROOM','Aryabhata Block',60,'gehu-hill-dehradun','CS',true),"
-            + "('room-mech','M-101','CLASSROOM','Mechanical Block',60,'gehu-hill-dehradun','MECH',true)");
+        "INSERT INTO rooms(id,code,kind,building,capacity,campus_id,department,active,verified) VALUES "
+            + "('room-101','101','CLASSROOM','Aryabhata Block',60,'gehu-hill-dehradun','CS',true,true),"
+            + "('room-202','202','CLASSROOM','Aryabhata Block',60,'gehu-hill-dehradun','CS',true,true),"
+            + "('room-mech','M-101','CLASSROOM','Mechanical Block',60,'gehu-hill-dehradun','MECH',true,true)");
 
     // Setup allocations
     jdbc.update("INSERT INTO allocations(user_id,room_id) VALUES ('coord-101','room-101')");
@@ -657,6 +657,106 @@ class BookingWorkflowPhase3Test {
                 .header("X-CSRF-Token", coord101.csrf()))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.ok").value(true));
+  }
+
+  @Test
+  void concurrentApprovalOfOverlappingRequestsHasOneWinner() throws Exception {
+    Login faculty = login("faculty@test.local", "password-2026");
+    Login clubHead = login("clubhead@test.local", "password-2026");
+
+    var reqBody1 =
+        Map.of(
+            "room_id", "room-101",
+            "date", tomorrow().toString(),
+            "start_time", "10:00:00",
+            "end_time", "12:00:00",
+            "purpose", "Concurrent Session 1",
+            "attendance", 30);
+    var reqBody2 =
+        Map.of(
+            "room_id", "room-101",
+            "date", tomorrow().toString(),
+            "start_time", "11:00:00",
+            "end_time", "13:00:00",
+            "purpose", "Concurrent Session 2",
+            "attendance", 30,
+            "club_id", "club-1");
+
+    String reqId1 =
+        json.readTree(
+                mvc.perform(
+                        post("/api/requests")
+                            .cookie(faculty.cookie())
+                            .header("X-CSRF-Token", faculty.csrf())
+                            .contentType("application/json")
+                            .content(json.writeValueAsString(reqBody1)))
+                    .andExpect(status().isCreated())
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString())
+            .get("id")
+            .asText();
+
+    String reqId2 =
+        json.readTree(
+                mvc.perform(
+                        post("/api/requests")
+                            .cookie(clubHead.cookie())
+                            .header("X-CSRF-Token", clubHead.csrf())
+                            .contentType("application/json")
+                            .content(json.writeValueAsString(reqBody2)))
+                    .andExpect(status().isCreated())
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString())
+            .get("id")
+            .asText();
+
+    fixture.complete = true;
+    Login coord101 = login("coord101@test.local", "password-2026");
+    var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+    var latch = new java.util.concurrent.CountDownLatch(1);
+    try {
+      var future1 =
+          executor.submit(
+              () -> {
+                latch.await();
+                return mvc.perform(
+                        post("/api/requests/" + reqId1 + "/approve")
+                            .cookie(coord101.cookie())
+                            .header("X-CSRF-Token", coord101.csrf())
+                            .contentType("application/json")
+                            .content(json.writeValueAsString(Map.of("reason", "Approve 1"))))
+                    .andReturn()
+                    .getResponse()
+                    .getStatus();
+              });
+      var future2 =
+          executor.submit(
+              () -> {
+                latch.await();
+                return mvc.perform(
+                        post("/api/requests/" + reqId2 + "/approve")
+                            .cookie(coord101.cookie())
+                            .header("X-CSRF-Token", coord101.csrf())
+                            .contentType("application/json")
+                            .content(json.writeValueAsString(Map.of("reason", "Approve 2"))))
+                    .andReturn()
+                    .getResponse()
+                    .getStatus();
+              });
+      latch.countDown();
+      List<Integer> statuses = List.of(future1.get(), future2.get());
+      assertThat(statuses).containsExactlyInAnyOrder(200, 409);
+    } finally {
+      executor.shutdown();
+    }
+
+    Integer activeOccupancies =
+        jdbc.queryForObject(
+            "SELECT count(*) FROM occupancies WHERE room_id='room-101' AND active=true",
+            Integer.class);
+    assertThat(activeOccupancies).isEqualTo(1);
   }
 
   @TestConfiguration

@@ -87,7 +87,14 @@ public class TimetableController {
   }
 
   private AuthenticatedUser staff(HttpServletRequest request) {
-    return auth.require(request);
+    var user = auth.require(request);
+    if (!user.hasRole("FACULTY")
+        && !user.hasRole("COORDINATOR")
+        && !user.hasRole("HOD")
+        && !user.hasRole("ADMIN")) {
+      throw new ApiException(403, "Staff permission required.");
+    }
+    return user;
   }
 
   @GetMapping("/{id}")

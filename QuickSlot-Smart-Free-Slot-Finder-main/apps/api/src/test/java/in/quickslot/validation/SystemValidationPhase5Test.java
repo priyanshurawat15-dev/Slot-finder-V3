@@ -592,7 +592,7 @@ class SystemValidationPhase5Test {
                 .param("end_time", "11:00"))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.rooms[?(@.code=='CR 999')].state").value("UNKNOWN"))
-        .andExpect(jsonPath("$.rooms[?(@.code=='CR 999')].reason").value("All course timetables for this room have not yet been verified."));
+        .andExpect(jsonPath("$.rooms[?(@.code=='CR 999')].reason").value("Room physical details and capacity have not yet been verified."));
     fixture.complete = true;
 
     // 2. Temporary closure blocks availability and creates OCCUPIED state with notice
