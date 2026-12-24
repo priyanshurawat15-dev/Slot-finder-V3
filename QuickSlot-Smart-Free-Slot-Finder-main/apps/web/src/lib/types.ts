@@ -156,6 +156,31 @@ export interface ImportSession {
   source?: Record<string, unknown>;
 }
 
+export interface FacultyDirectoryEntry {
+  id: string;
+  name: string;
+  verification_status?: "PENDING" | "VERIFIED";
+  normalized_name?: string;
+  initials?: string;
+  source?: string;
+  discovered_subjects?: string[];
+  discovered_sections?: string[];
+  mapping_status?: "MAPPED" | "UNMAPPED" | "AMBIGUOUS";
+  mapped_user_id?: string | null;
+}
+
+export interface FacultyResolutionCandidates {
+  faculty: FacultyDirectoryEntry;
+  mapping_notes: string;
+  conflicting_faculty: FacultyDirectoryEntry[];
+  candidate_users: {
+    id: string;
+    full_name: string;
+    email: string;
+    role: string;
+  }[];
+}
+
 export interface ImportVersion {
   id: string;
   scope_key: string;

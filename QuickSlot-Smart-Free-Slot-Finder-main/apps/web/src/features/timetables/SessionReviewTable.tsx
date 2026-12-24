@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { ImportSession, Room } from "../../lib/types";
-import { time } from "../../lib/format";
+import { roomKindTag, time } from "../../lib/format";
 import { SelectField } from "../../components/SelectField";
 
 const days = [
@@ -56,7 +56,7 @@ export function SessionReviewTable({
       { value: "", label: "Unresolved" },
       ...rooms.map((room) => ({
         value: room.id,
-        label: `${room.code} (${room.kind === "LT" ? "LT" : "CR"})`,
+        label: `${room.code} (${roomKindTag(room.kind)})`,
       })),
     ],
     [rooms],
@@ -241,14 +241,25 @@ export function SessionReviewTable({
                           type="button"
                           className="button button-outline button-small"
                           disabled={!bulkSelections[row.key]}
-                          onClick={() =>
+                          onClick={() => {
+                            const targetIndices =
+                              row.resolvedCount > 0 &&
+                              row.resolvedCount < row.indices.length
+                                ? row.indices.filter(
+                                    (idx) =>
+                                      sessions[idx].faculty_ids.length === 0,
+                                  )
+                                : row.indices;
                             applyBulkFaculty(
-                              row.indices,
+                              targetIndices,
                               bulkSelections[row.key],
-                            )
-                          }
+                            );
+                          }}
                         >
-                          Apply
+                          {row.resolvedCount > 0 &&
+                          row.resolvedCount < row.indices.length
+                            ? "Assign unresolved"
+                            : "Apply"}
                         </button>
                       </div>
                     </td>

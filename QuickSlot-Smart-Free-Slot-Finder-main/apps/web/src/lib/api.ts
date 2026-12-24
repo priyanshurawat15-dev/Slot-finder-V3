@@ -27,6 +27,8 @@ import type {
   ClosureInput,
   RoomVerificationInput,
   FacultyMapping,
+  FacultyDirectoryEntry,
+  FacultyResolutionCandidates,
   PilotVerificationReport,
 } from "./types";
 let csrfToken = "";
@@ -195,11 +197,50 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(details),
     }),
-  faculty: () => send<{ id: string; name: string }[]>("/timetables/faculty"),
+  faculty: () => send<FacultyDirectoryEntry[]>("/timetables/faculty"),
   createFaculty: (id: string, name: string) =>
-    send<{ id: string; name: string }>("/timetables/faculty", {
+    send<FacultyDirectoryEntry>("/timetables/faculty", {
       method: "POST",
       body: JSON.stringify({ id, name }),
+    }),
+  updateFaculty: (
+    id: string,
+    payload: { name?: string; verification_status?: "PENDING" | "VERIFIED" },
+  ) =>
+    send<FacultyDirectoryEntry>(`/timetables/faculty/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  mapFaculty: (sourceId: string, targetFacultyId: string) =>
+    send<FacultyDirectoryEntry>(
+      `/timetables/faculty/${encodeURIComponent(sourceId)}/map`,
+      {
+        method: "POST",
+        body: JSON.stringify({ target_faculty_id: targetFacultyId }),
+      },
+    ),
+  facultyCandidates: (id: string) =>
+    send<FacultyResolutionCandidates>(
+      `/timetables/faculty/${encodeURIComponent(id)}/candidates`,
+    ),
+  resolveFacultyMapping: (
+    id: string,
+    payload: {
+      target_status: "UNMAPPED" | "MAPPED";
+      user_id?: string;
+      notes?: string;
+    },
+  ) =>
+    send<FacultyDirectoryEntry>(
+      `/timetables/faculty/${encodeURIComponent(id)}/resolve-mapping`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  remapTimetable: (id: string) =>
+    send<ImportVersion>(`/timetables/${encodeURIComponent(id)}/remap`, {
+      method: "POST",
     }),
   teachers: () => send<{ id: string; name: string }[]>("/timetables/teachers"),
   teacherSchedule: (id: string, date: string) =>

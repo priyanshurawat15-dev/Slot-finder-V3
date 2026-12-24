@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -38,13 +39,19 @@ public class TimetableService implements TimetableLookup {
   private final ObjectMapper json;
   private final WriteLock writeLock;
   private final AuditService audit;
+  private final FacultyDiscoveryService discovery;
 
   public TimetableService(
-      JdbcTemplate jdbc, ObjectMapper json, WriteLock writeLock, AuditService audit) {
+      JdbcTemplate jdbc,
+      ObjectMapper json,
+      WriteLock writeLock,
+      AuditService audit,
+      FacultyDiscoveryService discovery) {
     this.jdbc = jdbc;
     this.json = json;
     this.writeLock = writeLock;
     this.audit = audit;
+    this.discovery = discovery;
   }
 
   public record Revision(
@@ -205,24 +212,8 @@ public class TimetableService implements TimetableLookup {
     } catch (IOException | RuntimeException error) {
       throw new ApiException(422, "Timetable extraction failed: " + error.getMessage());
     }
-    var roomCandidates =
-        jdbc.query(
-            "SELECT id, code, kind FROM rooms WHERE campus_id=? AND active",
-            (row, index) ->
-                new TimetableAutoMapper.RoomCandidate(
-                    row.getString("id"), row.getString("code"), row.getString("kind")),
-            user.campusId());
-    var facultyCandidates =
-        jdbc.query(
-            "SELECT tf.id, tf.name, COALESCE(fam.status, 'UNMAPPED') AS status "
-                + "FROM timetable_faculty tf "
-                + "LEFT JOIN faculty_account_mappings fam ON fam.timetable_faculty_id = tf.id "
-                + "WHERE tf.campus_id=?",
-            (row, index) ->
-                new TimetableAutoMapper.FacultyCandidate(
-                    row.getString("id"), row.getString("name"), row.getString("status")),
-            user.campusId());
-    extracted = TimetableAutoMapper.apply(extracted, roomCandidates, facultyCandidates);
+    discovery.discoverAndSync(extracted.sessions(), user);
+    extracted = applyAutoMapping(extracted, user.campusId());
     var issues = new ArrayList<>(extracted.issues());
     if (!extracted.metadata().isEmpty()) {
       if (extracted.metadata().containsKey("Campus ID")
@@ -778,14 +769,30 @@ public class TimetableService implements TimetableLookup {
         date);
   }
 
+  private Set<String> equivalentRoomIds(String roomId) {
+    var ids =
+        jdbc.queryForList(
+            "SELECT id FROM rooms WHERE id=? OR canonical_room_id=? "
+                + "OR id=(SELECT canonical_room_id FROM rooms WHERE id=?) "
+                + "OR (canonical_room_id IS NOT NULL AND canonical_room_id=(SELECT canonical_room_id FROM rooms WHERE id=?))",
+            String.class,
+            roomId,
+            roomId,
+            roomId,
+            roomId);
+    if (ids.isEmpty()) return Set.of(roomId);
+    return Set.copyOf(ids);
+  }
+
   @Override
   public List<BusyInterval> busy(String roomId, LocalDate date) {
+    Set<String> roomIds = equivalentRoomIds(roomId);
     return active(date).stream()
         .flatMap(revision -> revision.sessions().stream())
         .filter(
             entry ->
                 entry.roomId() != null
-                    && entry.roomId().equals(roomId)
+                    && roomIds.contains(entry.roomId())
                     && entry.weekday() == date.getDayOfWeek().getValue() - 1)
         .map(
             entry ->
@@ -796,7 +803,11 @@ public class TimetableService implements TimetableLookup {
 
   @Override
   public boolean covered(String roomId, LocalDate date) {
-    return active(date).stream().anyMatch(revision -> revision.coverageRoomIds().contains(roomId));
+    Set<String> roomIds = equivalentRoomIds(roomId);
+    return active(date).stream()
+        .anyMatch(
+            revision ->
+                revision.coverageRoomIds().stream().anyMatch(roomIds::contains));
   }
 
   @Override
@@ -814,9 +825,140 @@ public class TimetableService implements TimetableLookup {
                     && LocalTime.parse(entry.endTime()).isAfter(start));
   }
 
+  private Extraction applyAutoMapping(Extraction extracted, String campusId) {
+    var roomCandidates =
+        jdbc.query(
+            "SELECT id, code, kind FROM rooms WHERE campus_id=? AND active AND canonical_room_id IS NULL",
+            (row, index) ->
+                new TimetableAutoMapper.RoomCandidate(
+                    row.getString("id"), row.getString("code"), row.getString("kind")),
+            campusId);
+    var roomAliases =
+        jdbc.query(
+            "SELECT COALESCE(r.canonical_room_id, ra.room_id) AS room_id, ra.alias_code, ra.alias_kind "
+                + "FROM room_aliases ra JOIN rooms r ON r.id = ra.room_id WHERE ra.campus_id=?",
+            (row, index) ->
+                new TimetableAutoMapper.RoomAlias(
+                    row.getString("room_id"),
+                    row.getString("alias_code"),
+                    row.getString("alias_kind")),
+            campusId);
+    var facultyCandidates =
+        jdbc.query(
+            "SELECT tf.id, tf.name, COALESCE(fam.status, 'UNMAPPED') AS status "
+                + "FROM timetable_faculty tf "
+                + "LEFT JOIN faculty_account_mappings fam ON fam.timetable_faculty_id = tf.id "
+                + "WHERE tf.campus_id=?",
+            (row, index) ->
+                new TimetableAutoMapper.FacultyCandidate(
+                    row.getString("id"), row.getString("name"), row.getString("status")),
+            campusId);
+    var legacyToCanonical = new HashMap<String, String>();
+    jdbc.query(
+        "SELECT id, canonical_room_id FROM rooms WHERE campus_id=? AND canonical_room_id IS NOT NULL",
+        (row) -> {
+          legacyToCanonical.put(row.getString("id"), row.getString("canonical_room_id"));
+        },
+        campusId);
+    if (!legacyToCanonical.isEmpty()) {
+      List<Session> normalizedSessions = new ArrayList<>(extracted.sessions().size());
+      for (Session s : extracted.sessions()) {
+        if (s.roomId() != null && legacyToCanonical.containsKey(s.roomId())) {
+          normalizedSessions.add(
+              new Session(
+                  s.id(),
+                  s.weekday(),
+                  s.startTime(),
+                  s.endTime(),
+                  legacyToCanonical.get(s.roomId()),
+                  s.subject(),
+                  s.facultyIds(),
+                  s.section(),
+                  s.group(),
+                  s.source()));
+        } else {
+          normalizedSessions.add(s);
+        }
+      }
+      extracted = new Extraction(normalizedSessions, extracted.issues(), extracted.metadata());
+    }
+    return TimetableAutoMapper.apply(extracted, roomCandidates, roomAliases, facultyCandidates);
+  }
+
+  @Transactional
+  public int remapDraftsForCampus(AuthenticatedUser user) {
+    var drafts =
+        query(
+            "WHERE s.campus_id=? AND r.status='DRAFT' ORDER BY r.created_at DESC",
+            user.campusId());
+    int updated = 0;
+    for (var draft : drafts) {
+      var remapped =
+          applyAutoMapping(
+              new Extraction(draft.sessions(), draft.issues(), Map.of()), user.campusId());
+      jdbc.update(
+          "UPDATE timetable_revisions SET sessions=?::jsonb, issues=?::jsonb, version=version+1 WHERE id=?",
+          encode(remapped.sessions()),
+          encode(remapped.issues()),
+          draft.id());
+      updated++;
+    }
+    return updated;
+  }
+
+  @Transactional
+  public Map<String, Object> remapRevision(String revisionId, AuthenticatedUser user) {
+    var revision = find(revisionId, user.campusId(), true);
+    if ("PUBLISHED".equals(revision.status())) {
+      throw new ApiException(409, "Published revisions are immutable; upload a replacement");
+    }
+    var remapped =
+        applyAutoMapping(
+            new Extraction(revision.sessions(), revision.issues(), Map.of()), user.campusId());
+    jdbc.update(
+        "UPDATE timetable_revisions SET sessions=?::jsonb, issues=?::jsonb, version=version+1 WHERE id=?",
+        encode(remapped.sessions()),
+        encode(remapped.issues()),
+        revisionId);
+    audit.record(user, "timetable.remapped", revisionId, Map.of("session_count", remapped.sessions().size()));
+    return detail(revisionId, user);
+  }
+
   public List<Map<String, Object>> teachers(AuthenticatedUser user) {
-    return jdbc.queryForList(
-        "SELECT id,name FROM timetable_faculty WHERE campus_id=? ORDER BY name", user.campusId());
+    return jdbc.query(
+        "SELECT tf.id, tf.name, tf.verification_status, tf.normalized_name, tf.initials, tf.source, "
+            + "tf.discovered_subjects, tf.discovered_sections, "
+            + "COALESCE(fam.status, 'UNMAPPED') AS mapping_status, fam.user_id AS mapped_user_id "
+            + "FROM timetable_faculty tf "
+            + "LEFT JOIN faculty_account_mappings fam ON fam.timetable_faculty_id = tf.id "
+            + "WHERE tf.campus_id=? ORDER BY tf.name",
+        (row, idx) -> {
+          Map<String, Object> item = new LinkedHashMap<>();
+          item.put("id", row.getString("id"));
+          item.put("name", row.getString("name"));
+          item.put("verification_status", row.getString("verification_status"));
+          item.put("normalized_name", row.getString("normalized_name"));
+          item.put("initials", row.getString("initials"));
+          item.put("source", row.getString("source"));
+          item.put(
+              "discovered_subjects",
+              decode(
+                  row.getString("discovered_subjects") != null
+                      ? row.getString("discovered_subjects")
+                      : "[]",
+                  new TypeReference<List<String>>() {}));
+          item.put(
+              "discovered_sections",
+              decode(
+                  row.getString("discovered_sections") != null
+                      ? row.getString("discovered_sections")
+                      : "[]",
+                  new TypeReference<List<String>>() {}));
+          item.put("mapping_status", row.getString("mapping_status"));
+          item.put("mapped_user_id", row.getString("mapped_user_id"));
+          return item;
+        },
+        user.campusId());
   }
 
   @Transactional
@@ -827,16 +969,328 @@ public class TimetableService implements TimetableLookup {
         || name == null
         || name.isBlank()
         || name.length() > 150) throw new ApiException(422, "Provide faculty ID and name");
+    String cleanName = name.strip();
+    String norm = TimetableAutoMapper.normalizePersonName(cleanName);
+    String init = TimetableAutoMapper.initialsOf(cleanName);
     int added =
         jdbc.update(
-            "INSERT INTO timetable_faculty(id,campus_id,name) VALUES (?,?,?) ON CONFLICT DO"
-                + " NOTHING",
+            "INSERT INTO timetable_faculty(id,campus_id,name,verification_status,normalized_name,initials,source) "
+                + "VALUES (?,?,?,'VERIFIED',?,?,'DIRECTORY') ON CONFLICT DO NOTHING",
             facultyId,
             user.campusId(),
-            name.strip());
+            cleanName,
+            norm,
+            init);
     if (added == 0) throw new ApiException(409, "Faculty ID already exists");
-    audit.record(user, "faculty.created", id(), Map.of("faculty_id", facultyId, "name", name));
-    return Map.of("id", facultyId, "name", name.strip());
+    jdbc.update(
+        "INSERT INTO faculty_account_mappings(timetable_faculty_id, status, notes) "
+            + "VALUES (?, 'UNMAPPED', 'Added manually to faculty directory') ON CONFLICT (timetable_faculty_id) DO NOTHING",
+        facultyId);
+    remapDraftsForCampus(user);
+    audit.record(user, "faculty.created", id(), Map.of("faculty_id", facultyId, "name", cleanName));
+    return teachers(user).stream()
+        .filter(t -> facultyId.equals(t.get("id")))
+        .findFirst()
+        .orElse(Map.of("id", facultyId, "name", cleanName, "verification_status", "VERIFIED"));
+  }
+
+  @Transactional
+  public Map<String, Object> updateFaculty(
+      String facultyId, String name, String verificationStatus, AuthenticatedUser user) {
+    var existing =
+        jdbc.queryForList(
+            "SELECT id, name, verification_status FROM timetable_faculty WHERE id=? AND campus_id=?",
+            facultyId,
+            user.campusId());
+    if (existing.isEmpty()) throw new ApiException(404, "Faculty record not found");
+
+    String newName =
+        name != null && !name.isBlank() ? name.strip() : String.valueOf(existing.get(0).get("name"));
+    if (newName.length() > 150) throw new ApiException(422, "Faculty name must be at most 150 characters");
+    String newStatus =
+        verificationStatus != null && !verificationStatus.isBlank()
+            ? verificationStatus.strip().toUpperCase(Locale.ROOT)
+            : String.valueOf(existing.get(0).get("verification_status"));
+    if (!Set.of("PENDING", "VERIFIED").contains(newStatus)) {
+      throw new ApiException(422, "Verification status must be PENDING or VERIFIED");
+    }
+
+    String norm = TimetableAutoMapper.normalizePersonName(newName);
+    String init = TimetableAutoMapper.initialsOf(newName);
+    jdbc.update(
+        "UPDATE timetable_faculty SET name=?, normalized_name=?, initials=?, verification_status=? "
+            + "WHERE id=? AND campus_id=?",
+        newName,
+        norm,
+        init,
+        newStatus,
+        facultyId,
+        user.campusId());
+
+    int remappedDrafts = "VERIFIED".equals(newStatus) ? remapDraftsForCampus(user) : 0;
+    audit.record(
+        user,
+        "faculty.updated",
+        facultyId,
+        Map.of("name", newName, "verification_status", newStatus, "remapped_drafts", remappedDrafts));
+    return teachers(user).stream()
+        .filter(t -> facultyId.equals(t.get("id")))
+        .findFirst()
+        .orElse(Map.of("id", facultyId, "name", newName, "verification_status", newStatus));
+  }
+
+  /**
+   * Maps (merges) a discovered faculty record into an existing target faculty record,
+   * preserving discovered subject/section metadata, updating DRAFT sessions, and removing
+   * the duplicate discovered record.
+   */
+  @Transactional
+  public Map<String, Object> mapDiscoveredFaculty(
+      String sourceFacultyId, String targetFacultyId, AuthenticatedUser user) {
+    if (targetFacultyId == null || targetFacultyId.isBlank()) {
+      throw new ApiException(422, "Target faculty ID is required");
+    }
+    if (sourceFacultyId.equals(targetFacultyId)) {
+      throw new ApiException(422, "Cannot map a faculty record to itself");
+    }
+    var sourceRows =
+        jdbc.queryForList(
+            "SELECT id, discovered_subjects, discovered_sections FROM timetable_faculty WHERE id=? AND campus_id=?",
+            sourceFacultyId,
+            user.campusId());
+    if (sourceRows.isEmpty()) throw new ApiException(404, "Source faculty record not found");
+    var targetRows =
+        jdbc.queryForList(
+            "SELECT id, discovered_subjects, discovered_sections FROM timetable_faculty WHERE id=? AND campus_id=?",
+            targetFacultyId,
+            user.campusId());
+    if (targetRows.isEmpty()) throw new ApiException(404, "Target faculty record not found");
+
+    var mergedSubjects = new java.util.LinkedHashSet<String>();
+    var mergedSections = new java.util.LinkedHashSet<String>();
+    for (var row : List.of(targetRows.get(0), sourceRows.get(0))) {
+      Object subjRaw = row.get("discovered_subjects");
+      if (subjRaw != null) {
+        mergedSubjects.addAll(decode(subjRaw.toString(), new TypeReference<List<String>>() {}));
+      }
+      Object secRaw = row.get("discovered_sections");
+      if (secRaw != null) {
+        mergedSections.addAll(decode(secRaw.toString(), new TypeReference<List<String>>() {}));
+      }
+    }
+
+    jdbc.update(
+        "UPDATE timetable_faculty SET discovered_subjects=?::jsonb, discovered_sections=?::jsonb "
+            + "WHERE id=? AND campus_id=?",
+        encode(List.copyOf(mergedSubjects)),
+        encode(List.copyOf(mergedSections)),
+        targetFacultyId,
+        user.campusId());
+
+    var drafts =
+        query(
+            "WHERE s.campus_id=? AND r.status='DRAFT' ORDER BY r.created_at DESC",
+            user.campusId());
+    int updatedDrafts = 0;
+    for (var draft : drafts) {
+      boolean changed = false;
+      List<Session> updatedSessions = new ArrayList<>(draft.sessions().size());
+      for (var session : draft.sessions()) {
+        if (session.facultyIds() != null && session.facultyIds().contains(sourceFacultyId)) {
+          var nextIds = new java.util.LinkedHashSet<String>();
+          for (String fid : session.facultyIds()) {
+            nextIds.add(sourceFacultyId.equals(fid) ? targetFacultyId : fid);
+          }
+          updatedSessions.add(
+              new Session(
+                  session.id(),
+                  session.weekday(),
+                  session.startTime(),
+                  session.endTime(),
+                  session.roomId(),
+                  session.subject(),
+                  List.copyOf(nextIds),
+                  session.section(),
+                  session.group(),
+                  session.source()));
+          changed = true;
+        } else {
+          updatedSessions.add(session);
+        }
+      }
+      if (changed) {
+        jdbc.update(
+            "UPDATE timetable_revisions SET sessions=?::jsonb, version=version+1 WHERE id=?",
+            encode(updatedSessions),
+            draft.id());
+        updatedDrafts++;
+      }
+    }
+
+    jdbc.update(
+        "DELETE FROM timetable_faculty WHERE id=? AND campus_id=?",
+        sourceFacultyId,
+        user.campusId());
+    remapDraftsForCampus(user);
+    audit.record(
+        user,
+        "faculty.merged",
+        targetFacultyId,
+        Map.of(
+            "source_faculty_id",
+            sourceFacultyId,
+            "target_faculty_id",
+            targetFacultyId,
+            "updated_drafts",
+            updatedDrafts));
+    return teachers(user).stream()
+        .filter(t -> targetFacultyId.equals(t.get("id")))
+        .findFirst()
+        .orElse(Map.of("id", targetFacultyId));
+  }
+
+  public Map<String, Object> facultyResolutionCandidates(
+      String facultyId, AuthenticatedUser user) {
+    var all = teachers(user);
+    var current =
+        all.stream()
+            .filter(t -> facultyId.equals(t.get("id")))
+            .findFirst()
+            .orElseThrow(() -> new ApiException(404, "Faculty record not found"));
+
+    String normName =
+        TimetableAutoMapper.normalizePersonName(String.valueOf(current.get("name")));
+    String[] tokens = normName.isBlank() ? new String[0] : normName.split(" ");
+    String surname = tokens.length > 0 ? tokens[tokens.length - 1] : "";
+    String initials =
+        current.get("initials") != null && !String.valueOf(current.get("initials")).isBlank()
+            ? String.valueOf(current.get("initials"))
+            : TimetableAutoMapper.initialsOf(String.valueOf(current.get("name")));
+
+    List<Map<String, Object>> conflicting = new ArrayList<>();
+    for (var other : all) {
+      if (facultyId.equals(other.get("id"))) continue;
+      String otherNorm =
+          TimetableAutoMapper.normalizePersonName(String.valueOf(other.get("name")));
+      String[] otherTokens = otherNorm.isBlank() ? new String[0] : otherNorm.split(" ");
+      String otherSurname = otherTokens.length > 0 ? otherTokens[otherTokens.length - 1] : "";
+      String otherInitials =
+          other.get("initials") != null && !String.valueOf(other.get("initials")).isBlank()
+              ? String.valueOf(other.get("initials"))
+              : TimetableAutoMapper.initialsOf(String.valueOf(other.get("name")));
+      boolean sameSurname = !surname.isBlank() && surname.equals(otherSurname);
+      boolean sameInitials = !initials.isBlank() && initials.equals(otherInitials);
+      if (sameSurname || sameInitials) {
+        conflicting.add(other);
+      }
+    }
+
+    var notesRows =
+        jdbc.queryForList(
+            "SELECT notes FROM faculty_account_mappings WHERE timetable_faculty_id=?", facultyId);
+    String mappingNotes =
+        notesRows.isEmpty() || notesRows.get(0).get("notes") == null
+            ? ""
+            : String.valueOf(notesRows.get(0).get("notes"));
+
+    var candidateUsers =
+        jdbc.queryForList(
+            "SELECT id, full_name, email, role FROM users "
+                + "WHERE campus_id=? AND active=true AND role IN ('FACULTY','COORDINATOR','HOD') "
+                + "ORDER BY full_name",
+            user.campusId());
+
+    Map<String, Object> result = new LinkedHashMap<>();
+    result.put("faculty", current);
+    result.put("mapping_notes", mappingNotes);
+    result.put("conflicting_faculty", conflicting);
+    result.put("candidate_users", candidateUsers);
+    return result;
+  }
+
+  @Transactional
+  public Map<String, Object> resolveFacultyMapping(
+      String facultyId,
+      String targetStatus,
+      String userId,
+      String notes,
+      AuthenticatedUser user) {
+    var existing =
+        jdbc.queryForList(
+            "SELECT id, name FROM timetable_faculty WHERE id=? AND campus_id=?",
+            facultyId,
+            user.campusId());
+    if (existing.isEmpty()) throw new ApiException(404, "Faculty record not found");
+
+    if (targetStatus == null || targetStatus.isBlank()) {
+      throw new ApiException(422, "Provide target_status (UNMAPPED or MAPPED)");
+    }
+    String normalizedStatus = targetStatus.strip().toUpperCase(Locale.ROOT);
+    if (!Set.of("UNMAPPED", "MAPPED").contains(normalizedStatus)) {
+      throw new ApiException(422, "Resolution target_status must be UNMAPPED or MAPPED");
+    }
+
+    String resolvedUserId = null;
+    if ("MAPPED".equals(normalizedStatus)) {
+      if (userId == null || userId.isBlank()) {
+        throw new ApiException(422, "Provide user_id when resolving mapping to MAPPED");
+      }
+      resolvedUserId = userId.strip();
+      var uRows =
+          jdbc.queryForList(
+              "SELECT id, role, active, campus_id FROM users WHERE id=?", resolvedUserId);
+      if (uRows.isEmpty()) throw new ApiException(404, "User account not found");
+      var uRow = uRows.get(0);
+      if (!Boolean.TRUE.equals(uRow.get("active"))) {
+        throw new ApiException(400, "Cannot map to an inactive user account");
+      }
+      if (!user.campusId().equals(uRow.get("campus_id"))) {
+        throw new ApiException(403, "User belongs to another campus");
+      }
+      if (!Set.of("FACULTY", "COORDINATOR", "HOD").contains(String.valueOf(uRow.get("role")))) {
+        throw new ApiException(400, "User must hold a FACULTY, COORDINATOR, or HOD role");
+      }
+    }
+
+    String cleanNotes =
+        notes != null && !notes.isBlank()
+            ? notes.strip()
+            : ("MAPPED".equals(normalizedStatus)
+                ? "Explicitly linked to verified user account by admin"
+                : "Explicitly confirmed as distinct directory faculty by admin");
+    if (cleanNotes.length() > 255) cleanNotes = cleanNotes.substring(0, 255);
+
+    jdbc.update(
+        "INSERT INTO faculty_account_mappings(timetable_faculty_id, user_id, status, notes, mapped_at, mapped_by) "
+            + "VALUES (?, ?, ?, ?, now(), ?) "
+            + "ON CONFLICT (timetable_faculty_id) DO UPDATE SET "
+            + "user_id = EXCLUDED.user_id, status = EXCLUDED.status, notes = EXCLUDED.notes, "
+            + "mapped_at = EXCLUDED.mapped_at, mapped_by = EXCLUDED.mapped_by",
+        facultyId,
+        resolvedUserId,
+        normalizedStatus,
+        cleanNotes,
+        user.id());
+
+    jdbc.update(
+        "UPDATE timetable_faculty SET verification_status='VERIFIED' WHERE id=? AND campus_id=?",
+        facultyId,
+        user.campusId());
+
+    int remappedDrafts = remapDraftsForCampus(user);
+    audit.record(
+        user,
+        "faculty.mapping_resolved",
+        facultyId,
+        Map.of(
+            "status", normalizedStatus,
+            "user_id", resolvedUserId != null ? resolvedUserId : "",
+            "remapped_drafts", remappedDrafts));
+
+    return teachers(user).stream()
+        .filter(t -> facultyId.equals(t.get("id")))
+        .findFirst()
+        .orElse(Map.of("id", facultyId, "mapping_status", normalizedStatus));
   }
 
   public Map<String, Object> teacherSchedule(

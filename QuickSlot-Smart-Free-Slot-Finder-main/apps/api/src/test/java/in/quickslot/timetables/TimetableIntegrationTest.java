@@ -1345,4 +1345,331 @@ class TimetableIntegrationTest {
     assertThat(secondDraft.get("status")).isEqualTo("DRAFT");
     assertThat(service.covered("r-224", monday)).isTrue();
   }
+
+  @Test
+  void facultyAutoDiscoveryCreatesPendingWithoutUsersLinksExistingIsIdempotentAndRemapsOnVerify()
+      throws Exception {
+    java.nio.file.Path root = java.nio.file.Path.of("").toAbsolutePath();
+    while (root != null && !java.nio.file.Files.isDirectory(root.resolve("data/sources/gehu-dehradun"))) {
+      root = root.getParent();
+    }
+    assertThat(root).isNotNull();
+    byte[] pdfBytes =
+        java.nio.file.Files.readAllBytes(
+            root.resolve("data/sources/gehu-dehradun/B.Tech-C.S.E-V-TT-2.pdf"));
+
+    // Existing verified faculty member before upload
+    service.addFaculty("fac-aashish-verified", "Dr. Aashish Garg", admin);
+    Integer usersBefore = jdbc.queryForObject("SELECT count(*) FROM users", Integer.class);
+
+    var from = LocalDate.of(2026, 7, 1);
+    var until = LocalDate.of(2026, 12, 31);
+    var draft1 =
+        service.upload(admin, "B.Tech-C.S.E-V-TT-2.pdf", pdfBytes, "BTECH-CSE-DISCOVERY", from, until, List.of());
+
+    // Discovered faculty must NOT create any login accounts in users
+    Integer usersAfter = jdbc.queryForObject("SELECT count(*) FROM users", Integer.class);
+    assertThat(usersAfter).isEqualTo(usersBefore);
+
+    var teachersAfterFirst = service.teachers(admin);
+    assertThat(teachersAfterFirst.size()).isGreaterThan(10);
+
+    // Existing verified faculty was linked (not duplicated) and kept VERIFIED
+    var aashishMatches =
+        teachersAfterFirst.stream()
+            .filter(t -> "Dr. Aashish Garg".equals(t.get("name")))
+            .toList();
+    assertThat(aashishMatches).hasSize(1);
+    assertThat(aashishMatches.get(0).get("id")).isEqualTo("fac-aashish-verified");
+    assertThat(aashishMatches.get(0).get("verification_status")).isEqualTo("VERIFIED");
+
+    // Newly discovered faculty starts as PENDING
+    var himanshu =
+        teachersAfterFirst.stream()
+            .filter(t -> "Mr. Himanshu Namdev".equals(t.get("name")))
+            .findFirst()
+            .orElseThrow();
+    assertThat(himanshu.get("verification_status")).isEqualTo("PENDING");
+
+    // Repeated PDF import is idempotent (same faculty count, no duplicates)
+    service.upload(admin, "B.Tech-C.S.E-V-TT-2.pdf", pdfBytes, "BTECH-CSE-DISCOVERY-2", from, until, List.of());
+    assertThat(service.teachers(admin)).hasSize(teachersAfterFirst.size());
+
+    // Verifying a pending faculty updates status to VERIFIED and safely remaps drafts
+    var updated =
+        service.updateFaculty(
+            String.valueOf(himanshu.get("id")), "Mr. Himanshu Namdev", "VERIFIED", admin);
+    assertThat(updated.get("verification_status")).isEqualTo("VERIFIED");
+    assertThat(service.detail(draft1.get("id").toString(), admin).get("status")).isEqualTo("DRAFT");
+  }
+
+  @Test
+  void gehuRoomChartAliasesMapOldAndNewNamesToSameCanonicalRoomWithoutDuplicates() {
+    jdbc.update(
+        "INSERT INTO rooms(id,code,kind,building,capacity,campus_id,active,verified) VALUES "
+            + "('r-017-canon','017','CLASSROOM','CS Block',60,'gehu-hill-dehradun',true,true),"
+            + "('r-cr104-legacy','CR 104','CLASSROOM','CS Block',60,'gehu-hill-dehradun',false,true) "
+            + "ON CONFLICT DO NOTHING");
+    jdbc.update(
+        "UPDATE rooms SET canonical_room_id='r-017-canon', active=false WHERE id='r-cr104-legacy'");
+    jdbc.update(
+        "INSERT INTO room_aliases(id,campus_id,room_id,alias_code,alias_kind,source) VALUES "
+            + "('alias-cr104','gehu-hill-dehradun','r-017-canon','CR 104','CLASSROOM','ROOM-CHART.pdf'),"
+            + "('alias-017','gehu-hill-dehradun','r-017-canon','017','CLASSROOM','ROOM-CHART.pdf') "
+            + "ON CONFLICT DO NOTHING");
+
+    var extraction =
+        new ImportData.Extraction(
+            List.of(
+                new ImportData.Session(
+                    0, "10:10", "11:05", null, "TCS 501", List.of(), Map.of("text", "TCS 501\nCR 104")),
+                new ImportData.Session(
+                    1, "11:05", "12:00", null, "TCS 502", List.of(), Map.of("text", "TCS 502\n017 (CR)"))),
+            List.of(),
+            Map.of());
+    var mapped =
+        TimetableAutoMapper.apply(
+            extraction,
+            List.of(new TimetableAutoMapper.RoomCandidate("r-017-canon", "017", "CLASSROOM")),
+            List.of(new TimetableAutoMapper.RoomAlias("r-017-canon", "CR 104", "CLASSROOM")),
+            List.of());
+
+    assertThat(mapped.sessions().get(0).roomId()).isEqualTo("r-017-canon");
+    assertThat(mapped.sessions().get(1).roomId()).isEqualTo("r-017-canon");
+  }
+
+  @Test
+  void remapRevisionPersistsResolvedRoomsForExistingDraftUsingOldRoomNamesAndAliases()
+      throws Exception {
+    byte[] pdfBytes;
+    try (var doc = new org.apache.pdfbox.pdmodel.PDDocument()) {
+      var font =
+          new org.apache.pdfbox.pdmodel.font.PDType1Font(
+              org.apache.pdfbox.pdmodel.font.Standard14Fonts.FontName.HELVETICA);
+      String[][] pages = {
+        {"MON", "TCS 401\n113 (CR)", "TCS 401 Automata Theory Dr. Vikrant Sharma"},
+        {"TUE", "TCS 402\n224 (LT)", "TCS 402 Microprocessors Dr. Aashish Garg"},
+        {"WED", "TCS 403\n124 (LT)", "TCS 403 Operating Systems Mr. Himanshu Namdev"},
+        {"THU", "PCS 401\n302-A (LAB)", "PCS 401 OS Lab Dr. Vikrant Sharma"},
+      };
+      for (String[] p : pages) {
+        var page =
+            new org.apache.pdfbox.pdmodel.PDPage(
+                org.apache.pdfbox.pdmodel.common.PDRectangle.A4);
+        doc.addPage(page);
+        try (var cs = new org.apache.pdfbox.pdmodel.PDPageContentStream(doc, page)) {
+          cs.beginText();
+          cs.setFont(font, 10);
+          cs.newLineAtOffset(40, 800);
+          cs.showText("Course Name: B.Tech C.S.E  Semester: IV  Section: C1");
+          cs.endText();
+
+          float left = 40, mid = 120, right = 550;
+          float top = 760, hdrBottom = 730, rowBottom = 680;
+          cs.moveTo(left, top); cs.lineTo(right, top); cs.stroke();
+          cs.moveTo(left, hdrBottom); cs.lineTo(right, hdrBottom); cs.stroke();
+          cs.moveTo(left, rowBottom); cs.lineTo(right, rowBottom); cs.stroke();
+          cs.moveTo(left, top); cs.lineTo(left, rowBottom); cs.stroke();
+          cs.moveTo(mid, top); cs.lineTo(mid, rowBottom); cs.stroke();
+          cs.moveTo(right, top); cs.lineTo(right, rowBottom); cs.stroke();
+
+          cs.beginText();
+          cs.setFont(font, 9);
+          cs.newLineAtOffset(50, 742);
+          cs.showText("DAY / TIME");
+          cs.newLineAtOffset(100, 0);
+          cs.showText("09:00 - 10:00");
+          cs.endText();
+
+          cs.beginText();
+          cs.setFont(font, 9);
+          cs.newLineAtOffset(50, 702);
+          cs.showText(p[0]);
+          cs.endText();
+
+          float y = 710;
+          for (String line : p[1].split("\n")) {
+            cs.beginText();
+            cs.setFont(font, 9);
+            cs.newLineAtOffset(130, y);
+            cs.showText(line);
+            cs.endText();
+            y -= 12;
+          }
+
+          cs.beginText();
+          cs.setFont(font, 9);
+          cs.newLineAtOffset(40, 640);
+          cs.showText("SUBJECT CODE SUBJECT NAME FACULTY NAME");
+          cs.endText();
+          cs.beginText();
+          cs.setFont(font, 9);
+          cs.newLineAtOffset(40, 626);
+          cs.showText(p[2]);
+          cs.endText();
+        }
+      }
+      var out = new java.io.ByteArrayOutputStream();
+      doc.save(out);
+      pdfBytes = out.toByteArray();
+    }
+
+    // Upload before canonical/alias rooms exist in register so sessions start unresolved
+    var from = LocalDate.of(2026, 7, 1);
+    var until = LocalDate.of(2026, 12, 31);
+    var draft =
+        service.upload(admin, "B.Tech-CSE-IV-Sem.pdf", pdfBytes, "BTECH-CSE-IV-REMAP-TEST", from, until, List.of());
+    String draftId = String.valueOf(draft.get("id"));
+    @SuppressWarnings("unchecked")
+    var initialSessions = (List<ImportData.Session>) draft.get("sessions");
+    assertThat(initialSessions).hasSize(4);
+    assertThat(initialSessions).allSatisfy(s -> {
+      assertThat(s.roomId()).isNull();
+      assertThat(s.facultyIds()).hasSize(1);
+    });
+    Map<String, List<String>> facultyBefore = new java.util.HashMap<>();
+    initialSessions.forEach(s -> facultyBefore.put(s.subject(), s.facultyIds()));
+
+    // Register old room names and V14-style aliases after import
+    jdbc.update(
+        "INSERT INTO rooms(id,code,kind,building,capacity,campus_id,active,verified) VALUES "
+            + "('room-cr-201','CR 201','CLASSROOM','CS Block',60,'gehu-hill-dehradun',true,true),"
+            + "('room-lt-301','LT 301','LT','CS Block',120,'gehu-hill-dehradun',true,true),"
+            + "('room-lt-201','LT 201','LT','CS Block',120,'gehu-hill-dehradun',true,true),"
+            + "('room-lab-11','LAB 11','LAB','CS Block',40,'gehu-hill-dehradun',true,true) "
+            + "ON CONFLICT DO NOTHING");
+    jdbc.update(
+        "INSERT INTO room_aliases(id,campus_id,room_id,alias_code,alias_kind,source) VALUES "
+            + "('a-113','gehu-hill-dehradun','room-cr-201','113','CLASSROOM','ROOM-CHART.pdf'),"
+            + "('a-224','gehu-hill-dehradun','room-lt-301','224','LT','ROOM-CHART.pdf'),"
+            + "('a-124','gehu-hill-dehradun','room-lt-201','124','LT','ROOM-CHART.pdf'),"
+            + "('a-302a','gehu-hill-dehradun','room-lab-11','302-A','LAB','ROOM-CHART.pdf') "
+            + "ON CONFLICT DO NOTHING");
+
+    // Re-run auto-mapping on existing draft and verify persisted room IDs & preserved metadata
+    var remapped = service.remapRevision(draftId, admin);
+    var persisted = service.detail(draftId, admin);
+    @SuppressWarnings("unchecked")
+    var sessions = (List<ImportData.Session>) persisted.get("sessions");
+    assertThat(sessions).hasSize(4);
+    assertThat(sessions.stream().filter(s -> "TCS 401".equals(s.subject())).findFirst().orElseThrow().roomId())
+        .isEqualTo("room-cr-201");
+    assertThat(sessions.stream().filter(s -> "TCS 402".equals(s.subject())).findFirst().orElseThrow().roomId())
+        .isEqualTo("room-lt-301");
+    assertThat(sessions.stream().filter(s -> "TCS 403".equals(s.subject())).findFirst().orElseThrow().roomId())
+        .isEqualTo("room-lt-201");
+    assertThat(sessions.stream().filter(s -> "PCS 401".equals(s.subject())).findFirst().orElseThrow().roomId())
+        .isEqualTo("room-lab-11");
+    for (var s : sessions) {
+      assertThat(s.section()).isEqualTo("C1");
+      assertThat(s.facultyIds()).isEqualTo(facultyBefore.get(s.subject()));
+    }
+    assertThat(remapped.get("version")).isEqualTo(1);
+  }
+
+  @Test
+  void ambiguousFacultyRequiresExplicitAdminResolutionBeforeRemappingDrafts() throws Exception {
+    service.addFaculty("fac-akash-chauhan", "Mr. Akash Chauhan", admin);
+    service.addFaculty("fac-rahul-chauhan", "Mr. Rahul Chauhan", admin);
+    jdbc.update(
+        "UPDATE faculty_account_mappings SET status='AMBIGUOUS', "
+            + "notes='Multiple faculty matches with surname Chauhan in CSE directory' "
+            + "WHERE timetable_faculty_id IN ('fac-akash-chauhan', 'fac-rahul-chauhan')");
+
+    byte[] pdfBytes;
+    try (var doc = new org.apache.pdfbox.pdmodel.PDDocument()) {
+      var font =
+          new org.apache.pdfbox.pdmodel.font.PDType1Font(
+              org.apache.pdfbox.pdmodel.font.Standard14Fonts.FontName.HELVETICA);
+      var page =
+          new org.apache.pdfbox.pdmodel.PDPage(
+              org.apache.pdfbox.pdmodel.common.PDRectangle.A4);
+      doc.addPage(page);
+      try (var cs = new org.apache.pdfbox.pdmodel.PDPageContentStream(doc, page)) {
+        cs.beginText();
+        cs.setFont(font, 10);
+        cs.newLineAtOffset(40, 800);
+        cs.showText("Course Name: B.Tech C.S.E  Semester: V  Section: ML1");
+        cs.endText();
+
+        float left = 40, mid = 120, right = 550;
+        float top = 760, hdrBottom = 730, rowBottom = 680;
+        cs.moveTo(left, top); cs.lineTo(right, top); cs.stroke();
+        cs.moveTo(left, hdrBottom); cs.lineTo(right, hdrBottom); cs.stroke();
+        cs.moveTo(left, rowBottom); cs.lineTo(right, rowBottom); cs.stroke();
+        cs.moveTo(left, top); cs.lineTo(left, rowBottom); cs.stroke();
+        cs.moveTo(mid, top); cs.lineTo(mid, rowBottom); cs.stroke();
+        cs.moveTo(right, top); cs.lineTo(right, rowBottom); cs.stroke();
+
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(50, 742);
+        cs.showText("DAY / TIME");
+        cs.newLineAtOffset(100, 0);
+        cs.showText("09:00 - 10:00");
+        cs.endText();
+
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(50, 702);
+        cs.showText("MON");
+        cs.endText();
+
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(130, 710);
+        cs.showText("TCS 564");
+        cs.endText();
+
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(40, 640);
+        cs.showText("SUBJECT CODE SUBJECT NAME FACULTY NAME");
+        cs.endText();
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(40, 626);
+        cs.showText("TCS 564 NLP and CV Mr. Akash Chauhan");
+        cs.endText();
+      }
+      var out = new java.io.ByteArrayOutputStream();
+      doc.save(out);
+      pdfBytes = out.toByteArray();
+    }
+
+    Integer usersBefore = jdbc.queryForObject("SELECT count(*) FROM users", Integer.class);
+    var draft =
+        service.upload(
+            admin,
+            "ml1.pdf",
+            pdfBytes,
+            "BTECH-CSE-ML1-AMBIGUOUS",
+            LocalDate.of(2026, 7, 1),
+            LocalDate.of(2026, 12, 31),
+            List.of());
+    String draftId = String.valueOf(draft.get("id"));
+    @SuppressWarnings("unchecked")
+    var beforeSessions = (List<ImportData.Session>) draft.get("sessions");
+    assertThat(beforeSessions).hasSize(1);
+    assertThat(beforeSessions.get(0).facultyIds()).isEmpty();
+
+    var candidates = service.facultyResolutionCandidates("fac-akash-chauhan", admin);
+    @SuppressWarnings("unchecked")
+    var conflicting = (List<Map<String, Object>>) candidates.get("conflicting_faculty");
+    assertThat(conflicting)
+        .extracting(m -> m.get("id"))
+        .contains("fac-rahul-chauhan");
+
+    // Admin explicitly confirms distinct directory identity without creating users
+    var resolved =
+        service.resolveFacultyMapping(
+            "fac-akash-chauhan", "UNMAPPED", null, "Confirmed distinct from Rahul Chauhan", admin);
+    assertThat(resolved.get("mapping_status")).isEqualTo("UNMAPPED");
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM users", Integer.class))
+        .isEqualTo(usersBefore);
+
+    @SuppressWarnings("unchecked")
+    var afterSessions = (List<ImportData.Session>) service.detail(draftId, admin).get("sessions");
+    assertThat(afterSessions.get(0).facultyIds()).containsExactly("fac-akash-chauhan");
+  }
 }

@@ -24,15 +24,34 @@ public class AvailabilityService {
     this.timetables = timetables;
   }
 
+  private List<String> equivalentRoomIds(String roomId) {
+    var ids =
+        jdbc.queryForList(
+            "SELECT id FROM rooms WHERE id=? OR canonical_room_id=? "
+                + "OR id=(SELECT canonical_room_id FROM rooms WHERE id=?) "
+                + "OR (canonical_room_id IS NOT NULL AND canonical_room_id=(SELECT canonical_room_id FROM rooms WHERE id=?))",
+            String.class,
+            roomId,
+            roomId,
+            roomId,
+            roomId);
+    return ids.isEmpty() ? List.of(roomId) : ids;
+  }
+
   public List<BusyInterval> busy(String roomId, LocalDate date) {
     var intervals = new ArrayList<BusyInterval>();
     var lookup = timetables.getIfAvailable();
     if (lookup != null) intervals.addAll(lookup.busy(roomId, date));
     OffsetDateTime start = date.atStartOfDay(INDIA).toOffsetDateTime();
     OffsetDateTime end = date.plusDays(1).atStartOfDay(INDIA).toOffsetDateTime();
+    List<String> eqIds = equivalentRoomIds(roomId);
+    String placeholders = String.join(",", Collections.nCopies(eqIds.size(), "?"));
+    List<Object> params = new ArrayList<>(eqIds);
+    params.add(end);
+    params.add(start);
     intervals.addAll(
         jdbc.query(
-            "SELECT starts_at,ends_at,kind FROM occupancies WHERE room_id=? AND active AND"
+            "SELECT starts_at,ends_at,kind FROM occupancies WHERE room_id IN (" + placeholders + ") AND active AND"
                 + " starts_at<? AND ends_at>?",
             (row, index) -> {
               var a = row.getObject("starts_at", OffsetDateTime.class).atZoneSameInstant(INDIA);
@@ -42,9 +61,7 @@ public class AvailabilityService {
                   b.toLocalDate().isAfter(date) ? "23:59:59" : b.toLocalTime().toString();
               return new BusyInterval(from, until, row.getString("kind"));
             },
-            roomId,
-            end,
-            start));
+            params.toArray()));
     intervals.sort(Comparator.comparing(BusyInterval::startTime));
     return intervals;
   }
@@ -52,8 +69,13 @@ public class AvailabilityService {
   public Optional<String> activeClosureReason(String roomId, LocalDate date, LocalTime start, LocalTime end) {
     OffsetDateTime reqStart = date.atTime(start).atZone(INDIA).toOffsetDateTime();
     OffsetDateTime reqEnd = date.atTime(end).atZone(INDIA).toOffsetDateTime();
+    List<String> eqIds = equivalentRoomIds(roomId);
+    String placeholders = String.join(",", Collections.nCopies(eqIds.size(), "?"));
+    List<Object> params = new ArrayList<>(eqIds);
+    params.add(reqEnd);
+    params.add(reqStart);
     var list = jdbc.query(
-        "SELECT reason, closure_type FROM room_closures WHERE room_id=? AND active=true "
+        "SELECT reason, closure_type FROM room_closures WHERE room_id IN (" + placeholders + ") AND active=true "
             + "AND (closure_type='PERMANENT' OR (starts_at < ? AND ends_at > ?)) "
             + "ORDER BY CASE WHEN closure_type='PERMANENT' THEN 1 ELSE 2 END, created_at DESC LIMIT 1",
         (rs, rowNum) -> {
@@ -64,7 +86,7 @@ public class AvailabilityService {
           String type = rs.getString("closure_type");
           return "PERMANENT".equalsIgnoreCase(type) ? "Room is permanently closed." : "Room is temporarily closed.";
         },
-        roomId, reqEnd, reqStart);
+        params.toArray());
     if (!list.isEmpty()) {
       return Optional.of(list.get(0));
     }

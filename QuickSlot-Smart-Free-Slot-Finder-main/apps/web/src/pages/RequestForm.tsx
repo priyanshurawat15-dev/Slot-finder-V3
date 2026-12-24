@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import type { ClashCheckResult, ManagedClub, Room } from "../lib/types";
-import { campusToday } from "../lib/format";
+import { campusToday, roomKindTag } from "../lib/format";
 import { useAuth } from "../lib/auth";
 import { ErrorText, Notice, PageHeading } from "../components/ui";
 import { HourSlotSelect } from "../components/HourSlotSelect";
@@ -142,7 +142,7 @@ export function RequestForm() {
               { value: "", label: "Choose a classroom or lecture theatre" },
               ...rooms.map((room) => ({
                 value: room.id,
-                label: `${room.code} (${room.kind === "LT" ? "LT" : "CR"})${room.building ? ` · ${room.building}` : ""}${room.capacity !== null ? ` · ${room.capacity} seats` : ""}`,
+                label: `${room.code} (${roomKindTag(room.kind)})${room.building ? ` · ${room.building}` : ""}${room.capacity !== null ? ` · ${room.capacity} seats` : ""}`,
               })),
             ]}
           />

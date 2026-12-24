@@ -230,25 +230,78 @@ public final class PdfTimetableAdapter {
                   null));
       }
     }
-    // Second pass: attach per-section legend faculty hints so multi-page sections resolve even if the legend is on another page of the same section
+    // Second pass: attach per-section legend faculty hints and expand parallel ELECTIVE slots
+    List<Session> finalSessions = new ArrayList<>(sessions.size());
+    List<Issue> finalIssues = new ArrayList<>(issues);
     for (var entry : sessions) {
       Object skObj = entry.source().get("section_key");
-      if (skObj != null) {
-        Map<String, String> legend = legendsBySection.get(String.valueOf(skObj));
-        if (legend != null) {
-          String hint = legend.get(normalizeSubjectKey(entry.subject()));
-          if (hint != null) {
-            entry.source().put("faculty_hint", hint);
+      Map<String, String> legend =
+          skObj != null ? legendsBySection.get(String.valueOf(skObj)) : null;
+      entry.source().remove("section_key");
+
+      if ("ELECTIVE".equalsIgnoreCase(normalizeSubjectKey(entry.subject())) && legend != null) {
+        List<String> electiveCodes = extractElectiveCodes(entry.source().get("text"), legend);
+        if (!electiveCodes.isEmpty()) {
+          finalIssues.removeIf(
+              iss -> "CELL_REVIEW".equals(iss.code()) && entry.id().equals(iss.sessionId()));
+          for (String code : electiveCodes) {
+            String hint = legend.get(code);
+            Map<String, Object> srcCopy = new LinkedHashMap<>(entry.source());
+            srcCopy.put("elective_group", "ELECTIVE");
+            if (hint != null) {
+              srcCopy.put("faculty_hint", hint);
+              srcCopy.put("venue_hint", hint);
+            }
+            var expanded =
+                new Session(
+                    entry.weekday(),
+                    entry.startTime(),
+                    entry.endTime(),
+                    null,
+                    code,
+                    List.of(),
+                    entry.section(),
+                    entry.group(),
+                    srcCopy);
+            finalSessions.add(expanded);
+            finalIssues.add(
+                issue(
+                    "CELL_REVIEW",
+                    "Resolve subject, room and faculty against approved directories",
+                    srcCopy,
+                    expanded.id()));
           }
+          continue;
         }
-        entry.source().remove("section_key");
       }
+
+      if (legend != null) {
+        String hint = legend.get(normalizeSubjectKey(entry.subject()));
+        if (hint != null) {
+          entry.source().put("faculty_hint", hint);
+        }
+      }
+      finalSessions.add(entry);
     }
     Map<String, String> metadata = new LinkedHashMap<>();
     if (lastCourse != null) metadata.put("Course Name", lastCourse);
     if (lastSemester != null) metadata.put("Semester", lastSemester);
     if (!discoveredSections.isEmpty()) metadata.put("Sections", String.join(", ", discoveredSections));
-    return new Extraction(sessions, issues, metadata);
+    return new Extraction(finalSessions, finalIssues, metadata);
+  }
+
+  private static List<String> extractElectiveCodes(Object rawTextObj, Map<String, String> legend) {
+    if (rawTextObj == null || legend == null || legend.isEmpty()) return List.of();
+    String rawText = String.valueOf(rawTextObj);
+    List<String> codes = new ArrayList<>();
+    for (String line : rawText.split("\\R")) {
+      String norm = normalizeSubjectKey(line);
+      if (norm.isEmpty() || "ELECTIVE".equals(norm)) continue;
+      if (legend.containsKey(norm) && !codes.contains(norm)) {
+        codes.add(norm);
+      }
+    }
+    return codes;
   }
 
   private static String parseHeader(Pattern pattern, String pageText) {
