@@ -25,6 +25,17 @@ interface Props {
   onRemove(index: number): void;
 }
 
+function normalizePerson(raw: string): string {
+  return raw
+    .replace(/\([^)]*$/g, "")
+    .trim()
+    .replace(/^(?:dr|mr|ms|mrs|prof|er)\.?\s+/i, "")
+    .replace(/\./g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
 export function SessionReviewTable({
   sessions,
   rooms,
@@ -42,6 +53,16 @@ export function SessionReviewTable({
   const [openFacultyRow, setOpenFacultyRow] = useState<number | null>(null);
   const [facultyQuery, setFacultyQuery] = useState("");
   const [bulkSelections, setBulkSelections] = useState<Record<string, string>>({});
+  const [quickPickSelections, setQuickPickSelections] = useState<
+    Record<number, string[]>
+  >({});
+  const [quickPickCoTeach, setQuickPickCoTeach] = useState<
+    Record<number, boolean>
+  >({});
+  const [quickPickBusy, setQuickPickBusy] = useState(false);
+  const [quickPickMessage, setQuickPickMessage] = useState("");
+  const [quickPickError, setQuickPickError] = useState("");
+  const [quickPickSection, setQuickPickSection] = useState<string>("");
 
   const roomById = useMemo(
     () => new Map(rooms.map((r) => [r.id, r])),
@@ -180,8 +201,369 @@ export function SessionReviewTable({
     }
   };
 
+  const facultyByNormName = useMemo(() => {
+    const map = new Map<string, { id: string; name: string }[]>();
+    for (const f of faculty) {
+      const norm = normalizePerson(f.name);
+      if (!norm) continue;
+      const list = map.get(norm) || [];
+      list.push(f);
+      map.set(norm, list);
+    }
+    return map;
+  }, [faculty]);
+
+  const quickPickSessions = useMemo(() => {
+    return sessions
+      .map((session, index) => ({ session, index }))
+      .filter(({ session }) => {
+        if (session.faculty_ids.length > 0) return false;
+        const hint = session.source?.faculty_hint
+          ? String(session.source.faculty_hint).trim()
+          : "";
+        return /[/,&]/.test(hint);
+      })
+      .map(({ session, index }) => {
+        const hint = String(session.source?.faculty_hint || "");
+        const parts = hint.split(/\s*\/\s*|\s*,\s*|\s*&\s*/);
+        const candidates: { id: string; name: string }[] = [];
+        for (const rawPart of parts) {
+          const norm = normalizePerson(rawPart);
+          if (!norm) continue;
+          const matches = facultyByNormName.get(norm) || [];
+          for (const m of matches) {
+            if (!candidates.some((c) => c.id === m.id)) {
+              candidates.push(m);
+            }
+          }
+        }
+        return { session, index, hint, candidates };
+      });
+  }, [sessions, facultyByNormName]);
+
+  const quickPickSectionCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const sec of sections) {
+      counts.set(sec, 0);
+    }
+    for (const item of quickPickSessions) {
+      const sec = String(item.session.section || "—").trim() || "—";
+      counts.set(sec, (counts.get(sec) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [sections, quickPickSessions]);
+
+  const filteredQuickPickSessions = useMemo(() => {
+    if (!quickPickSection) return [];
+    if (quickPickSection === "__ALL__") return quickPickSessions;
+    return quickPickSessions.filter(
+      ({ session }) =>
+        (String(session.section || "—").trim() || "—") === quickPickSection,
+    );
+  }, [quickPickSessions, quickPickSection]);
+
+  const toggleQuickPickCandidate = (
+    rowIndex: number,
+    facultyId: string,
+    checked: boolean,
+  ) => {
+    setQuickPickError("");
+    setQuickPickMessage("");
+    setQuickPickSelections((prev) => {
+      const current = prev[rowIndex] || [];
+      const coTeach = Boolean(quickPickCoTeach[rowIndex]);
+      if (!checked) {
+        return {
+          ...prev,
+          [rowIndex]: current.filter((id) => id !== facultyId),
+        };
+      }
+      if (!coTeach) {
+        return { ...prev, [rowIndex]: [facultyId] };
+      }
+      return {
+        ...prev,
+        [rowIndex]: current.includes(facultyId)
+          ? current
+          : [...current, facultyId],
+      };
+    });
+  };
+
+  const confirmQuickPick = (rowIndex: number) => {
+    const selectedIds = quickPickSelections[rowIndex] || [];
+    if (selectedIds.length === 0) {
+      setQuickPickError("Select a faculty candidate before confirming.");
+      return;
+    }
+    const coTeach = Boolean(quickPickCoTeach[rowIndex]);
+    if (selectedIds.length > 1 && !coTeach) {
+      setQuickPickError(
+        "Enable co-teaching confirmation before assigning multiple faculty.",
+      );
+      return;
+    }
+
+    setQuickPickBusy(true);
+    setQuickPickError("");
+    setQuickPickMessage("");
+    try {
+      const target = sessions[rowIndex];
+      const tStart = time(target.start_time);
+      const tEnd = time(target.end_time);
+      for (let i = 0; i < sessions.length; i++) {
+        if (i === rowIndex) continue;
+        const other = sessions[i];
+        if (other.weekday !== target.weekday) continue;
+        const oStart = time(other.start_time);
+        const oEnd = time(other.end_time);
+        if (!(tStart < oEnd && oStart < tEnd)) continue;
+        for (const fid of selectedIds) {
+          if (other.faculty_ids.includes(fid)) {
+            const fname = facultyById.get(fid) || fid;
+            setQuickPickError(
+              `Conflict: ${fname} is already assigned on ${days[other.weekday] || other.weekday} ${oStart}–${oEnd} (${other.section || "Section"} · ${other.subject}).`,
+            );
+            return;
+          }
+        }
+      }
+
+      update(rowIndex, {
+        faculty_ids: selectedIds,
+        source: { ...(target.source || {}), manual: true },
+      });
+      setQuickPickSelections((prev) => {
+        const next = { ...prev };
+        delete next[rowIndex];
+        return next;
+      });
+      const assignedNames = selectedIds
+        .map((id) => facultyById.get(id) || id)
+        .join(", ");
+      setQuickPickMessage(
+        `Assigned ${assignedNames} to ${target.section || "Section"} ${target.subject} (${days[target.weekday] || target.weekday} ${tStart}–${tEnd}). Click Save review to persist.`,
+      );
+    } finally {
+      setQuickPickBusy(false);
+    }
+  };
+
   return (
     <div className="review-table-wrap">
+      {editable && quickPickSessions.length > 0 && (
+        <details style={{ marginBottom: "0.75rem" }}>
+          <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+            Faculty Candidate Quick-Pick ({quickPickSessions.length} unresolved
+            slash-separated sessions)
+          </summary>
+          <p style={{ margin: "0.4rem 0" }}>
+            <small>
+              Candidates are listed in unselected state from the PDF{" "}
+              <code>faculty_hint</code>. Select the actual instructor(s) and
+              confirm; faculty overlap checks run before applying.
+            </small>
+          </p>
+          {quickPickError && (
+            <p role="alert" style={{ color: "#b91c1c", margin: "0.35rem 0" }}>
+              <small>{quickPickError}</small>
+            </p>
+          )}
+          {quickPickMessage && (
+            <p role="status" style={{ color: "#047857", margin: "0.35rem 0" }}>
+              <small>{quickPickMessage}</small>
+            </p>
+          )}
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: "0.75rem",
+              alignItems: "center",
+              margin: "0.5rem 0",
+            }}
+          >
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "0.45rem",
+                fontSize: "0.85rem",
+              }}
+            >
+              <span>Section</span>
+              <select
+                aria-label="Quick-Pick section filter"
+                value={quickPickSection}
+                onChange={(e) => setQuickPickSection(e.target.value)}
+              >
+                <option value="">Select section…</option>
+                <option value="__ALL__">
+                  All sections ({quickPickSessions.length})
+                </option>
+                {quickPickSectionCounts.map(([sec, count]) => (
+                  <option key={sec} value={sec}>
+                    {sec} ({count})
+                  </option>
+                ))}
+              </select>
+            </label>
+            {!quickPickSection && (
+              <small style={{ opacity: 0.8 }}>
+                Choose a section to review its unresolved sessions.
+              </small>
+            )}
+          </div>
+          {quickPickSection && filteredQuickPickSessions.length === 0 && (
+            <p style={{ margin: "0.35rem 0" }}>
+              <small>No unresolved slash-separated sessions in {quickPickSection}.</small>
+            </p>
+          )}
+          {filteredQuickPickSessions.length > 0 && (
+          <div style={{ overflowX: "auto", maxHeight: "24rem", overflowY: "auto" }}>
+            <table
+              className="data-table"
+              style={{ fontSize: "0.85rem", width: "100%", borderCollapse: "collapse" }}
+            >
+              <thead>
+                <tr>
+                  <th>Section</th>
+                  <th>Subject</th>
+                  <th>Slot</th>
+                  <th>Room</th>
+                  <th>PDF faculty hint</th>
+                  <th>Select candidate(s)</th>
+                  <th>Confirm</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredQuickPickSessions.map(({ session, index, hint, candidates }) => {
+                  const selectedIds = quickPickSelections[index] || [];
+                  const coTeach = Boolean(quickPickCoTeach[index]);
+                  const roomObj = session.room_id
+                    ? roomById.get(session.room_id)
+                    : undefined;
+                  const roomLabel = roomObj
+                    ? `${roomObj.code} (${roomKindTag(roomObj.kind)})`
+                    : session.room_id || "Unresolved";
+                  const controlStyle = {
+                    width: "16px",
+                    height: "16px",
+                    minWidth: "16px",
+                    margin: 0,
+                    padding: 0,
+                    flexShrink: 0,
+                  } as const;
+                  const labelStyle = {
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "0.45rem",
+                    fontSize: "0.82rem",
+                    lineHeight: 1.3,
+                    cursor: "pointer",
+                  } as const;
+                  return (
+                    <tr key={session.id || index}>
+                      <td style={{ verticalAlign: "middle", whiteSpace: "nowrap" }}>
+                        {session.section || "—"}
+                      </td>
+                      <td style={{ verticalAlign: "middle", whiteSpace: "nowrap" }}>
+                        {session.subject}
+                      </td>
+                      <td style={{ verticalAlign: "middle", whiteSpace: "nowrap" }}>
+                        {days[session.weekday] || session.weekday}{" "}
+                        {time(session.start_time)}–{time(session.end_time)}
+                      </td>
+                      <td style={{ verticalAlign: "middle", whiteSpace: "nowrap" }}>
+                        {roomLabel}
+                      </td>
+                      <td style={{ verticalAlign: "middle", minWidth: "11rem" }}>
+                        <small>{hint}</small>
+                      </td>
+                      <td style={{ verticalAlign: "middle", padding: "0.45rem 0.5rem" }}>
+                        {candidates.length === 0 ? (
+                          <small>No directory match</small>
+                        ) : (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "0.35rem",
+                            }}
+                          >
+                            {candidates.map((cand) => (
+                              <label key={cand.id} style={labelStyle}>
+                                <input
+                                  type={coTeach ? "checkbox" : "radio"}
+                                  name={`quick-pick-${index}`}
+                                  style={controlStyle}
+                                  checked={selectedIds.includes(cand.id)}
+                                  onChange={(e) =>
+                                    toggleQuickPickCandidate(
+                                      index,
+                                      cand.id,
+                                      e.target.checked,
+                                    )
+                                  }
+                                />
+                                <span>{cand.name}</span>
+                              </label>
+                            ))}
+                            {candidates.length > 1 && (
+                              <label
+                                style={{
+                                  ...labelStyle,
+                                  fontSize: "0.76rem",
+                                  opacity: 0.85,
+                                  marginTop: "0.15rem",
+                                  paddingTop: "0.25rem",
+                                  borderTop: "1px dashed rgba(128, 128, 128, 0.3)",
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  style={controlStyle}
+                                  checked={coTeach}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setQuickPickCoTeach((prev) => ({
+                                      ...prev,
+                                      [index]: checked,
+                                    }));
+                                    if (!checked && selectedIds.length > 1) {
+                                      setQuickPickSelections((prev) => ({
+                                        ...prev,
+                                        [index]: [],
+                                      }));
+                                    }
+                                  }}
+                                />
+                                <span>Confirm co-teaching</span>
+                              </label>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ verticalAlign: "middle", whiteSpace: "nowrap" }}>
+                        <button
+                          type="button"
+                          className="button button-outline button-small"
+                          style={{ whiteSpace: "nowrap" }}
+                          disabled={quickPickBusy || selectedIds.length === 0}
+                          onClick={() => confirmQuickPick(index)}
+                        >
+                          Confirm &amp; apply
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          )}
+        </details>
+      )}
       {subjectSummary.length > 0 && (
         <details style={{ marginBottom: "0.75rem" }}>
           <summary style={{ cursor: "pointer", fontWeight: 600 }}>

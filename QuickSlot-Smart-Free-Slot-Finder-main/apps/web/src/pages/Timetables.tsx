@@ -32,6 +32,8 @@ export function Timetables() {
   const [sessions, setSessions] = useState<ImportSession[]>([]);
   const [coverage, setCoverage] = useState<string[]>([]);
   const [acknowledge, setAcknowledge] = useState(false);
+  const [acknowledgeIncompleteFaculty, setAcknowledgeIncompleteFaculty] =
+    useState(false);
   const [dirty, setDirty] = useState(false);
   const [scope, setScope] = useState("");
   const [from, setFrom] = useState(campusToday());
@@ -61,6 +63,7 @@ export function Timetables() {
     setError(null);
     setSuccess("");
     setAcknowledge(false);
+    setAcknowledgeIncompleteFaculty(false);
     try {
       const detail = await api.version(id);
       setSelected(detail);
@@ -87,6 +90,7 @@ export function Timetables() {
       setSessions(detail.sessions || []);
       setCoverage(detail.coverage_room_ids || []);
       setAcknowledge(false);
+      setAcknowledgeIncompleteFaculty(false);
       setSuccess(
         "File uploaded as a draft. Review every extracted session before publication.",
       );
@@ -111,8 +115,16 @@ export function Timetables() {
       );
       setSelected(result);
       setDirty(false);
+      setAcknowledgeIncompleteFaculty(false);
       setSessions(result.sessions || []);
-      setSuccess("Review saved. Check the remaining issues before publishing.");
+      const unresolvedCount = (result.issues || []).filter(
+        (i) => i.code === "UNRESOLVED_FACULTY",
+      ).length;
+      setSuccess(
+        unresolvedCount > 0
+          ? `Review saved with ${unresolvedCount} unresolved faculty warning(s). Acknowledge incomplete faculty mapping to publish, or assign remaining faculty first.`
+          : "Review saved. Check the remaining issues before publishing.",
+      );
       await load();
     } catch (e) {
       setError(e);
@@ -129,9 +141,11 @@ export function Timetables() {
       const result = await api.publish(
         selected.id,
         selected.version ?? selected.expected_revision ?? 0,
+        acknowledgeIncompleteFaculty,
       );
       setSelected(result);
       setDirty(false);
+      setAcknowledgeIncompleteFaculty(false);
       setSuccess(
         "Timetable published. The prior version is retained in history.",
       );
@@ -364,29 +378,57 @@ export function Timetables() {
                   I checked the source, session mappings, dates and coverage
                   claims.
                 </label>
-                <div className="form-actions">
-                  <button
-                    className="button button-outline"
-                    disabled={busy || !acknowledge}
-                    onClick={review}
-                  >
-                    <Check size={17} />
-                    Save verified review
-                  </button>
-                  <button
-                    className="button button-primary"
-                    disabled={
-                      busy ||
-                      selected.status !== "REVIEWED" ||
-                      dirty ||
-                      !!selected.issues?.length ||
-                      !acknowledge
-                    }
-                    onClick={publish}
-                  >
-                    Publish timetable <ArrowUpRight size={17} />
-                  </button>
-                </div>
+                {(() => {
+                  const unresolvedWarnings = (selected.issues || []).filter(
+                    (i) => i.code === "UNRESOLVED_FACULTY",
+                  ).length;
+                  const blockingIssues = (selected.issues || []).filter(
+                    (i) => i.code !== "UNRESOLVED_FACULTY",
+                  ).length;
+                  return (
+                    <>
+                      {unresolvedWarnings > 0 && (
+                        <label className="checkbox-label">
+                          <input
+                            type="checkbox"
+                            checked={acknowledgeIncompleteFaculty}
+                            onChange={(e) =>
+                              setAcknowledgeIncompleteFaculty(e.target.checked)
+                            }
+                          />
+                          I acknowledge {unresolvedWarnings} session(s) have
+                          unresolved faculty mappings (Teacher Lookup will show
+                          incomplete coverage).
+                        </label>
+                      )}
+                      <div className="form-actions">
+                        <button
+                          className="button button-outline"
+                          disabled={busy || !acknowledge}
+                          onClick={review}
+                        >
+                          <Check size={17} />
+                          Save verified review
+                        </button>
+                        <button
+                          className="button button-primary"
+                          disabled={
+                            busy ||
+                            selected.status !== "REVIEWED" ||
+                            dirty ||
+                            blockingIssues > 0 ||
+                            !acknowledge ||
+                            (unresolvedWarnings > 0 &&
+                              !acknowledgeIncompleteFaculty)
+                          }
+                          onClick={publish}
+                        >
+                          Publish timetable <ArrowUpRight size={17} />
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
               </section>
             </>
           )}

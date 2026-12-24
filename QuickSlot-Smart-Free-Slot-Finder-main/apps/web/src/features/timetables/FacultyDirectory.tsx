@@ -13,6 +13,19 @@ type StatusFilter =
   | "VERIFIED"
   | "AMBIGUOUS";
 
+function phoneticKey(name: string): string {
+  return name
+    .trim()
+    .replace(/^(?:dr|mr|ms|mrs|prof|er)\.?\s+/i, "")
+    .toUpperCase()
+    .replace(/CHOU/g, "CHAU")
+    .replace(/EE/g, "I")
+    .replace(/OO/g, "U")
+    .replace(/AA/g, "A")
+    .replace(/[^A-Z0-9]+/g, " ")
+    .trim();
+}
+
 export function FacultyDirectory({
   faculty,
   onCreated,
@@ -202,6 +215,39 @@ export function FacultyDirectory({
     [faculty],
   );
 
+  const potentialDuplicates = useMemo(() => {
+    const groups = new Map<string, FacultyDirectoryEntry[]>();
+    for (const f of faculty) {
+      const key = phoneticKey(f.name);
+      if (!key) continue;
+      const list = groups.get(key) || [];
+      list.push(f);
+      groups.set(key, list);
+    }
+    const pairs: {
+      source: FacultyDirectoryEntry;
+      target: FacultyDirectoryEntry;
+    }[] = [];
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      const sorted = [...list].sort((a, b) => {
+        const aVer = a.verification_status === "VERIFIED" ? 0 : 1;
+        const bVer = b.verification_status === "VERIFIED" ? 0 : 1;
+        return aVer - bVer;
+      });
+      const target = sorted[0];
+      for (let i = 1; i < sorted.length; i++) {
+        pairs.push({ source: sorted[i], target });
+      }
+    }
+    return pairs;
+  }, [faculty]);
+
+  const duplicateSourceIds = useMemo(
+    () => new Set(potentialDuplicates.map((p) => p.source.id)),
+    [potentialDuplicates],
+  );
+
   const openResolveAmbiguous = async (id: string) => {
     setBusy(true);
     setError(null);
@@ -255,6 +301,44 @@ export function FacultyDirectory({
         <p role="status">
           <small>{notice}</small>
         </p>
+      )}
+      {potentialDuplicates.length > 0 && (
+        <div
+          role="region"
+          aria-label="Potential duplicate faculty spellings"
+          style={{
+            border: "1px solid #f59e0b",
+            borderRadius: "0.375rem",
+            padding: "0.5rem 0.75rem",
+            marginBottom: "0.75rem",
+          }}
+        >
+          <small>
+            <strong>Potential spelling duplicate(s) detected</strong> (not
+            merged automatically):
+          </small>
+          <ul style={{ margin: "0.35rem 0 0", paddingLeft: "1.1rem" }}>
+            {potentialDuplicates.map(({ source, target }) => (
+              <li key={`${source.id}->${target.id}`} style={{ fontSize: "0.85rem" }}>
+                <strong>{source.name}</strong> ({source.id}) &harr;{" "}
+                <strong>{target.name}</strong> ({target.id}){" "}
+                <button
+                  type="button"
+                  className="text-link"
+                  disabled={busy}
+                  onClick={() => {
+                    setSearch(phoneticKey(source.name).split(" ")[0] || "");
+                    setStatusFilter("ALL");
+                    setMappingId(source.id);
+                    setMapTargetId(target.id);
+                  }}
+                >
+                  Review &amp; merge
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
 
       <div
@@ -416,7 +500,8 @@ export function FacultyDirectory({
                             Resolve ambiguous
                           </button>
                         )}
-                        {isPending && verifiedTargets.length > 0 && (
+                        {(isPending || duplicateSourceIds.has(person.id)) &&
+                          verifiedTargets.length > 0 && (
                           mappingId === person.id ? (
                             <>
                               <select

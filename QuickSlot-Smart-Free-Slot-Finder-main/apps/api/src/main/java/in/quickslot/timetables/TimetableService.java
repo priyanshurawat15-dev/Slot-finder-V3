@@ -327,18 +327,47 @@ public class TimetableService implements TimetableLookup {
                       src);
                 })
             .toList();
+    List<Issue> reviewWarnings = new ArrayList<>();
+    for (var s : sessions) {
+      if (!s.isOnline() && (s.facultyIds() == null || s.facultyIds().isEmpty())) {
+        String hint =
+            s.source() != null && s.source().get("faculty_hint") != null
+                ? String.valueOf(s.source().get("faculty_hint")).strip()
+                : "";
+        reviewWarnings.add(
+            issue(
+                "UNRESOLVED_FACULTY",
+                (s.section() != null && !s.section().isBlank() ? s.section() + " · " : "")
+                    + s.subject()
+                    + " ("
+                    + s.startTime()
+                    + "-"
+                    + s.endTime()
+                    + ") has unresolved faculty"
+                    + (!hint.isEmpty() ? ": " + hint : ""),
+                s.source() != null ? s.source() : Map.of(),
+                s.id()));
+      }
+    }
     jdbc.update(
         "UPDATE timetable_revisions SET"
-            + " sessions=?::jsonb,issues='[]',coverage_room_ids=?::jsonb,acknowledged=true,status='REVIEWED',version=version+1"
+            + " sessions=?::jsonb,issues=?::jsonb,coverage_room_ids=?::jsonb,acknowledged=true,status='REVIEWED',version=version+1"
             + " WHERE id=?",
         encode(sessions),
+        encode(reviewWarnings),
         encode(payload.coverageRoomIds().stream().distinct().sorted().toList()),
         revisionId);
     audit.record(
         user,
         "timetable.reviewed",
         revisionId,
-        Map.of("session_count", sessions.size(), "coverage_room_ids", payload.coverageRoomIds()));
+        Map.of(
+            "session_count",
+            sessions.size(),
+            "unresolved_faculty_count",
+            reviewWarnings.size(),
+            "coverage_room_ids",
+            payload.coverageRoomIds()));
     return detail(revisionId, user);
   }
 
@@ -396,7 +425,6 @@ public class TimetableService implements TimetableLookup {
           || entry.subject().toUpperCase().contains("ELECTIVE"))
         throw new ApiException(422, "Resolve the exact subject, including elective subgroup");
       if (entry.facultyIds() == null
-          || (!entry.isOnline() && entry.facultyIds().isEmpty())
           || entry.facultyIds().size() > 10
           || !faculty.containsAll(entry.facultyIds()))
         throw new ApiException(422, "Faculty IDs must be in the approved faculty directory");
@@ -407,12 +435,16 @@ public class TimetableService implements TimetableLookup {
       for (int j = i + 1; j < sessions.size(); j++) {
         var a = sessions.get(i);
         var b = sessions.get(j);
+        if (isCombinedClass(a, b)) {
+          continue;
+        }
         if (a.roomId() != null
             && a.roomId().equals(b.roomId())
             && a.weekday() == b.weekday()
             && a.startTime().equals(b.startTime())
             && a.endTime().equals(b.endTime())
-            && a.subject().equalsIgnoreCase(b.subject())) {
+            && a.subject().equalsIgnoreCase(b.subject())
+            && areGroupsConflicting(a.group(), b.group())) {
           throw new ApiException(
               422,
               "Duplicate timetable session found for room "
@@ -474,6 +506,29 @@ public class TimetableService implements TimetableLookup {
     }
   }
 
+  static boolean isCombinedClass(Session a, Session b) {
+    if (a.roomId() == null || !a.roomId().equals(b.roomId())) return false;
+    if (a.weekday() != b.weekday()) return false;
+    if (!a.startTime().equals(b.startTime()) || !a.endTime().equals(b.endTime())) return false;
+    if (a.subject() == null
+        || b.subject() == null
+        || !a.subject().strip().equalsIgnoreCase(b.subject().strip())) {
+      return false;
+    }
+    if (a.section() == null
+        || a.section().isBlank()
+        || b.section() == null
+        || b.section().isBlank()) {
+      return false;
+    }
+    if (isSameSection(a.section(), b.section())) {
+      return false;
+    }
+    Set<String> facA = a.facultyIds() != null ? Set.copyOf(a.facultyIds()) : Set.of();
+    Set<String> facB = b.facultyIds() != null ? Set.copyOf(b.facultyIds()) : Set.of();
+    return facA.equals(facB);
+  }
+
   private static boolean overlaps(Session left, Session right) {
     if (left.roomId() == null || right.roomId() == null) {
       return false;
@@ -531,8 +586,26 @@ public class TimetableService implements TimetableLookup {
     return !a.isEmpty() && a.equalsIgnoreCase(b);
   }
 
+  private static boolean isParallelElective(Session a, Session b) {
+    Object egA = a.source() != null ? a.source().get("elective_group") : null;
+    Object egB = b.source() != null ? b.source().get("elective_group") : null;
+    if (egA == null || egB == null) return false;
+    String groupKeyA = String.valueOf(egA).strip();
+    String groupKeyB = String.valueOf(egB).strip();
+    if (groupKeyA.isEmpty() || !groupKeyA.equalsIgnoreCase(groupKeyB)) return false;
+    if (a.subject() == null
+        || b.subject() == null
+        || a.subject().strip().equalsIgnoreCase(b.subject().strip())) {
+      return false;
+    }
+    String gA = normalizeGroup(a.group());
+    String gB = normalizeGroup(b.group());
+    return (gA == null && gB == null) || !areGroupsConflicting(a.group(), b.group());
+  }
+
   public static boolean isSectionConflict(Session a, Session b) {
     if (!isSameSection(a.section(), b.section())) return false;
+    if (isParallelElective(a, b)) return false;
     return areGroupsConflicting(a.group(), b.group());
   }
 
@@ -563,14 +636,31 @@ public class TimetableService implements TimetableLookup {
   @Transactional
   public Map<String, Object> publish(
       String revisionId, int expectedVersion, AuthenticatedUser user) {
+    return publish(revisionId, expectedVersion, false, user);
+  }
+
+  @Transactional
+  public Map<String, Object> publish(
+      String revisionId,
+      int expectedVersion,
+      boolean acknowledgeIncompleteFaculty,
+      AuthenticatedUser user) {
     writeLock.acquire();
     var revision = find(revisionId, user.campusId(), true);
     if (revision.version() != expectedVersion)
       throw new ApiException(409, "Revision changed; reload before publishing");
-    if (!revision.status().equals("REVIEWED")
-        || !revision.issues().isEmpty()
-        || !revision.acknowledged())
+    if (!revision.status().equals("REVIEWED") || !revision.acknowledged())
       throw new ApiException(409, "Review and resolve every issue before publishing");
+    boolean hasBlockingIssues =
+        revision.issues().stream().anyMatch(i -> !"UNRESOLVED_FACULTY".equals(i.code()));
+    long unresolvedFacultyCount =
+        revision.issues().stream().filter(i -> "UNRESOLVED_FACULTY".equals(i.code())).count();
+    if (hasBlockingIssues)
+      throw new ApiException(409, "Review and resolve every issue before publishing");
+    if (unresolvedFacultyCount > 0 && !acknowledgeIncompleteFaculty)
+      throw new ApiException(
+          409,
+          "Acknowledge incomplete faculty mapping or resolve all faculty warnings before publishing");
     validate(revision.sessions(), revision.coverageRoomIds(), user.campusId());
     checkConflicts(revision);
     for (var previous :
@@ -598,7 +688,17 @@ public class TimetableService implements TimetableLookup {
         "UPDATE timetable_revisions SET status='PUBLISHED',published_at=now(),version=version+1"
             + " WHERE id=?",
         revisionId);
-    audit.record(user, "timetable.published", revisionId, Map.of("scope_key", revision.scopeKey()));
+    audit.record(
+        user,
+        "timetable.published",
+        revisionId,
+        Map.of(
+            "scope_key",
+            revision.scopeKey(),
+            "unresolved_faculty_count",
+            unresolvedFacultyCount,
+            "acknowledged_incomplete_faculty",
+            acknowledgeIncompleteFaculty));
     return detail(revisionId, user);
   }
 
@@ -1438,10 +1538,28 @@ public class TimetableService implements TimetableLookup {
             facultyId,
             user.campusId());
     if (teacher.isEmpty()) throw new ApiException(404, "Teacher not found");
+    String targetNormName =
+        TimetableAutoMapper.normalizePersonName(String.valueOf(teacher.get(0).get("name")));
+    boolean incompleteCoverage = false;
+    int unassignedHintSessions = 0;
     List<Map<String, Object>> sessions = new ArrayList<>();
     for (var revision : active(date)) {
       if (!revision.campusId().equals(user.campusId())) continue;
-      for (var entry : revision.sessions())
+      for (var entry : revision.sessions()) {
+        if (!entry.isOnline() && (entry.facultyIds() == null || entry.facultyIds().isEmpty())) {
+          incompleteCoverage = true;
+          if (entry.source() != null && entry.source().get("faculty_hint") != null) {
+            String hint = String.valueOf(entry.source().get("faculty_hint"));
+            for (String part : hint.split("\\s*/\\s*|\\s*,\\s*|\\s+&\\s+")) {
+              String cleaned = part.replaceAll("\\(.*$", "").strip();
+              if (!targetNormName.isEmpty()
+                  && targetNormName.equals(TimetableAutoMapper.normalizePersonName(cleaned))) {
+                unassignedHintSessions++;
+                break;
+              }
+            }
+          }
+        }
         if (entry.weekday() == date.getDayOfWeek().getValue() - 1
             && entry.facultyIds() != null
             && entry.facultyIds().contains(facultyId)) {
@@ -1471,6 +1589,7 @@ public class TimetableService implements TimetableLookup {
           session.put("group", entry.group());
           sessions.add(session);
         }
+      }
     }
     sessions.sort(java.util.Comparator.comparing(entry -> (String) entry.get("start_time")));
 
@@ -1535,8 +1654,18 @@ public class TimetableService implements TimetableLookup {
     result.put("sessions", sessions);
     result.put("scheduled_classes", sessions);
     result.put("free_periods", freePeriods);
+    result.put("incomplete_faculty_coverage", incompleteCoverage);
+    result.put("unassigned_hint_sessions", unassignedHintSessions);
     if (nextClass != null) result.put("next_scheduled_class", nextClass);
-    result.put("notice", "Scheduled teaching venues; not live location or meeting availability.");
+    result.put(
+        "notice",
+        incompleteCoverage
+            ? "Incomplete timetable coverage: published timetable(s) contain sessions with unassigned faculty"
+                + (unassignedHintSessions > 0
+                    ? " (" + unassignedHintSessions + " mention this teacher in PDF hints)"
+                    : "")
+                + ". This schedule may omit classes and does not establish availability."
+            : "Scheduled teaching venues; not live location or meeting availability.");
     return result;
   }
 }

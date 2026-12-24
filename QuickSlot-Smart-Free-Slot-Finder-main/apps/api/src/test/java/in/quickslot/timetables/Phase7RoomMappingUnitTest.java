@@ -209,20 +209,25 @@ class Phase7RoomMappingUnitTest {
   }
 
   @Test
-  void mapsCec529AudiToNewAudiAndCoTaughtSlashFacultyToBothTeachers() {
+  void leavesSlashSeparatedFacultyWithoutInitialsUnresolvedAndMapsExplicitInitialsAndSingleFaculty() {
     var rooms =
         List.of(
             new RoomCandidate("room-529", "529", "LT"),
-            new RoomCandidate("room-302-a", "302-A", "LAB"));
+            new RoomCandidate("room-302-a", "302-A", "LAB"),
+            new RoomCandidate("room-017", "017", "CLASSROOM"),
+            new RoomCandidate("room-224", "224", "LT"));
     var faculty =
         List.of(
             new TimetableAutoMapper.FacultyCandidate("fac-tashi", "Ms. Tashi Negi", "UNMAPPED"),
-            new TimetableAutoMapper.FacultyCandidate("fac-rachit", "Mr. Rachit Rawat", "UNMAPPED"));
+            new TimetableAutoMapper.FacultyCandidate("fac-rachit", "Mr. Rachit Rawat", "UNMAPPED"),
+            new TimetableAutoMapper.FacultyCandidate("fac-rr", "Mr. Rachit Rastogi", "UNMAPPED"),
+            new TimetableAutoMapper.FacultyCandidate("fac-nk", "Ms. Neelam Kathait", "UNMAPPED"),
+            new TimetableAutoMapper.FacultyCandidate("fac-hn", "Mr. Himanshu Namdev", "UNMAPPED"));
 
     var cecAudi =
         new ImportData.Session(
             0, "16:00", "16:55", null, "CEC", List.of(), Map.of("text", "CEC\n(G2)\n529\n(AUDI)"));
-    var coTaughtLab =
+    var slashLabNoInitials =
         new ImportData.Session(
             1,
             "14:10",
@@ -233,15 +238,161 @@ class Phase7RoomMappingUnitTest {
             Map.of(
                 "text", "PCS 502\n302-A (LAB)",
                 "faculty_hint", "Ms. Tashi Negi / Mr. Rachit Rawat"));
+    var explicitInitials =
+        new ImportData.Session(
+            2,
+            "08:00",
+            "08:55",
+            null,
+            "XCS 501",
+            List.of(),
+            Map.of(
+                "text", "XCS 501\n(NK)\n017 (CR)",
+                "faculty_hint", "Mr. Rachit Rastogi / Ms. Neelam Kathait"));
+    var singleUnambiguous =
+        new ImportData.Session(
+            3,
+            "11:05",
+            "12:00",
+            null,
+            "TCS 504",
+            List.of(),
+            Map.of(
+                "text", "TCS 504\n224 (LT)",
+                "faculty_hint", "Mr. Himanshu Namdev"));
 
     var mapped =
         TimetableAutoMapper.apply(
-            new ImportData.Extraction(List.of(cecAudi, coTaughtLab), List.of(), Map.of()),
+            new ImportData.Extraction(
+                List.of(cecAudi, slashLabNoInitials, explicitInitials, singleUnambiguous),
+                List.of(),
+                Map.of()),
             rooms,
             faculty);
 
     assertThat(mapped.sessions().get(0).roomId()).isEqualTo("room-529");
     assertThat(mapped.sessions().get(1).roomId()).isEqualTo("room-302-a");
-    assertThat(mapped.sessions().get(1).facultyIds()).containsExactly("fac-tashi", "fac-rachit");
+    assertThat(mapped.sessions().get(1).facultyIds()).isEmpty();
+    assertThat(mapped.sessions().get(2).roomId()).isEqualTo("room-017");
+    assertThat(mapped.sessions().get(2).facultyIds()).containsExactly("fac-nk");
+    assertThat(mapped.sessions().get(3).roomId()).isEqualTo("room-224");
+    assertThat(mapped.sessions().get(3).facultyIds()).containsExactly("fac-hn");
+  }
+
+  @Test
+  void distinguishesCombinedMultiSectionClassesFromDuplicatesAndClashes() {
+    var a1 =
+        new ImportData.Session(
+            0, "11:05", "12:00", "r-224", "TCS 504", List.of("fac-himanshu"), "A1", null, Map.of());
+    var a2 =
+        new ImportData.Session(
+            0, "11:05", "12:00", "r-224", "TCS 504", List.of("fac-himanshu"), "A2", null, Map.of());
+    var dupA1 =
+        new ImportData.Session(
+            0, "11:05", "12:00", "r-224", "TCS 504", List.of("fac-himanshu"), "A1", null, Map.of());
+    var diffSubject =
+        new ImportData.Session(
+            0, "11:05", "12:00", "r-224", "TCS 502", List.of("fac-himanshu"), "A2", null, Map.of());
+    var adjacent =
+        new ImportData.Session(
+            0, "10:10", "11:05", "r-224", "TCS 504", List.of("fac-himanshu"), "A2", null, Map.of());
+
+    assertThat(TimetableService.isCombinedClass(a1, a2)).isTrue();
+    assertThat(TimetableService.isCombinedClass(a1, dupA1)).isFalse();
+    assertThat(TimetableService.isCombinedClass(a1, diffSubject)).isFalse();
+    assertThat(TimetableService.isCombinedClass(a1, adjacent)).isFalse();
+  }
+
+  @Test
+  void allowsParallelElectivesInSameSectionButRejectsSameSubjectOrCoreOverlap() {
+    var elec584 =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-114", "TCS 584", List.of("fac-1"), "A1", null,
+            Map.of("elective_group", "ELECTIVE"));
+    var elec595 =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-115", "TCS 595", List.of("fac-2"), "A1", null,
+            Map.of("elective_group", "ELECTIVE"));
+    var elec584Dup =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-116", "TCS 584", List.of("fac-3"), "A1", null,
+            Map.of("elective_group", "ELECTIVE"));
+    var coreClass =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-106", "TCS 502", List.of("fac-4"), "A1", null, Map.of());
+    var elecG1a =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-114", "TCS 584", List.of("fac-1"), "A1", "G1",
+            Map.of("elective_group", "ELECTIVE"));
+    var elecG1b =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-115", "TCS 595", List.of("fac-2"), "A1", "G1",
+            Map.of("elective_group", "ELECTIVE"));
+
+    assertThat(TimetableService.isSectionConflict(elec584, elec595)).isFalse();
+    assertThat(TimetableService.isSectionConflict(elec584, elec584Dup)).isTrue();
+    assertThat(TimetableService.isSectionConflict(elec584, coreClass)).isTrue();
+    assertThat(TimetableService.isSectionConflict(elecG1a, elecG1b)).isTrue();
+  }
+
+  @Test
+  void remapClearsStaleMultiFacultyAutoAssignmentsButPreservesInitialsAndManualEdits() {
+    var rooms = List.of(new RoomCandidate("r-302a", "302-A", "LAB"));
+    var faculty =
+        List.of(
+            new TimetableAutoMapper.FacultyCandidate("fac-tashi", "Ms. Tashi Negi", "UNMAPPED"),
+            new TimetableAutoMapper.FacultyCandidate("fac-rachit", "Mr. Rachit Rawat", "UNMAPPED"),
+            new TimetableAutoMapper.FacultyCandidate("fac-nk", "Ms. Neelam Kathait", "UNMAPPED"));
+
+    var staleSlash =
+        new ImportData.Session(
+            "s-stale",
+            1,
+            "14:10",
+            "16:00",
+            "r-302a",
+            "PCS 502",
+            List.of("fac-tashi", "fac-rachit"),
+            "A1",
+            null,
+            Map.of("text", "PCS 502\n302-A (LAB)", "faculty_hint", "Ms. Tashi Negi / Mr. Rachit Rawat"));
+    var manualSlash =
+        new ImportData.Session(
+            "s-manual",
+            1,
+            "14:10",
+            "16:00",
+            "r-302a",
+            "PCS 502",
+            List.of("fac-tashi", "fac-rachit"),
+            "C1",
+            null,
+            Map.of(
+                "text", "PCS 502\n302-A (LAB)",
+                "faculty_hint", "Ms. Tashi Negi / Mr. Rachit Rawat",
+                "manual", true));
+    var explicitInitials =
+        new ImportData.Session(
+            "s-init",
+            0,
+            "08:00",
+            "08:55",
+            "r-302a",
+            "XCS 501",
+            List.of("fac-nk"),
+            "A1",
+            null,
+            Map.of("text", "XCS 501\n(NK)\n017 (CR)", "faculty_hint", "Mr. Rachit Rastogi / Ms. Neelam Kathait"));
+
+    var remapped =
+        TimetableAutoMapper.apply(
+            new ImportData.Extraction(
+                List.of(staleSlash, manualSlash, explicitInitials), List.of(), Map.of()),
+            rooms,
+            faculty);
+
+    assertThat(remapped.sessions().get(0).facultyIds()).isEmpty();
+    assertThat(remapped.sessions().get(1).facultyIds()).containsExactly("fac-tashi", "fac-rachit");
+    assertThat(remapped.sessions().get(2).facultyIds()).containsExactly("fac-nk");
   }
 }

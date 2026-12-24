@@ -179,10 +179,17 @@ export const api = {
         expected_revision,
       }),
     }),
-  publish: (id: string, expected_revision: number) =>
+  publish: (
+    id: string,
+    expected_revision: number,
+    acknowledge_incomplete_faculty = false,
+  ) =>
     send<ImportVersion>(`/timetables/${id}/publish`, {
       method: "POST",
-      body: JSON.stringify({ expected_revision }),
+      body: JSON.stringify({
+        expected_revision,
+        acknowledge_incomplete_faculty,
+      }),
     }),
   createRoom: (room: Omit<Room, "id">) =>
     send<Room>("/rooms", { method: "POST", body: JSON.stringify(room) }),

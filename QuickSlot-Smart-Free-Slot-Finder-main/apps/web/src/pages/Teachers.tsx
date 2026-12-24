@@ -184,6 +184,10 @@ export function Teachers() {
                 )}
               </div>
 
+              {schedule.incomplete_faculty_coverage && (
+                <Notice>{schedule.notice}</Notice>
+              )}
+
               {/* Next Scheduled Class Card */}
               {schedule.next_scheduled_class && (
                 <div
