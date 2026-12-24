@@ -52,3 +52,29 @@ export function statusName(value: string) {
     )[value] || value
   );
 }
+export function roomKindTag(kind: string) {
+  return (
+    (
+      {
+        CLASSROOM: "CR",
+        LT: "LT",
+        LAB: "LAB",
+        SEMINAR_HALL: "SH",
+        AUDITORIUM: "AUD",
+      } as Record<string, string>
+    )[kind] || kind
+  );
+}
+export function roomKindName(kind: string) {
+  return (
+    (
+      {
+        CLASSROOM: "Classroom",
+        LT: "Lecture theatre",
+        LAB: "Lab",
+        SEMINAR_HALL: "Seminar hall",
+        AUDITORIUM: "Auditorium",
+      } as Record<string, string>
+    )[kind] || kind
+  );
+}

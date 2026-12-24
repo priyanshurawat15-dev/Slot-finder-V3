@@ -32,6 +32,12 @@ public class TimetableController {
 
   public record FacultyInput(String id, String name) {}
 
+  public record FacultyUpdateInput(String name, String verificationStatus) {}
+
+  public record FacultyMapInput(String targetFacultyId) {}
+
+  public record FacultyResolveMappingInput(String targetStatus, String userId, String notes) {}
+
   public record PublishInput(Integer expectedRevision) {}
 
   @GetMapping
@@ -73,6 +79,42 @@ public class TimetableController {
       @RequestBody FacultyInput payload, HttpServletRequest request) {
     return ResponseEntity.status(201)
         .body(service.addFaculty(payload.id(), payload.name(), auth.admin(request)));
+  }
+
+  @PatchMapping("/faculty/{id}")
+  public Object updateFaculty(
+      @PathVariable String id,
+      @RequestBody FacultyUpdateInput payload,
+      HttpServletRequest request) {
+    return service.updateFaculty(
+        id, payload.name(), payload.verificationStatus(), auth.admin(request));
+  }
+
+  @PostMapping("/faculty/{id}/map")
+  public Object mapFaculty(
+      @PathVariable String id,
+      @RequestBody FacultyMapInput payload,
+      HttpServletRequest request) {
+    return service.mapDiscoveredFaculty(id, payload.targetFacultyId(), auth.admin(request));
+  }
+
+  @GetMapping("/faculty/{id}/candidates")
+  public Object facultyCandidates(@PathVariable String id, HttpServletRequest request) {
+    return service.facultyResolutionCandidates(id, auth.admin(request));
+  }
+
+  @PostMapping("/faculty/{id}/resolve-mapping")
+  public Object resolveFacultyMapping(
+      @PathVariable String id,
+      @RequestBody FacultyResolveMappingInput payload,
+      HttpServletRequest request) {
+    return service.resolveFacultyMapping(
+        id, payload.targetStatus(), payload.userId(), payload.notes(), auth.admin(request));
+  }
+
+  @PostMapping("/{id}/remap")
+  public Object remap(@PathVariable String id, HttpServletRequest request) {
+    return service.remapRevision(id, auth.admin(request));
   }
 
   @GetMapping("/teachers")

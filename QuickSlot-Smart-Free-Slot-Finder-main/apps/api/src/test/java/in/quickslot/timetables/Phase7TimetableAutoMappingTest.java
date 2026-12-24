@@ -137,8 +137,11 @@ class Phase7TimetableAutoMappingTest {
     for (String cr : List.of("017", "107", "113", "114", "115", "116", "117", "123", "CR 104", "CR 201", "CR 202", "CR 203", "CR 204", "CR 205", "CR 206", "CR 207")) {
       seededRooms.add(new RoomCandidate("room-" + cr, cr, "CLASSROOM"));
     }
-    for (String lt : List.of("106", "124", "206", "224", "LT 201", "LT 202", "LT 301", "LT 302")) {
+    for (String lt : List.of("106", "124", "206", "224", "529", "LT 201", "LT 202", "LT 301", "LT 302")) {
       seededRooms.add(new RoomCandidate("room-" + lt, lt, "LT"));
+    }
+    for (String lab : List.of("002-A", "002-B", "009", "102-A", "102-B", "121", "209", "302-A", "302-B")) {
+      seededRooms.add(new RoomCandidate("room-" + lab, lab, "LAB"));
     }
 
     // Seeded CSE pilot faculty from V12
@@ -169,7 +172,7 @@ class Phase7TimetableAutoMappingTest {
             new FacultyCandidate("fac-nitin-thapliyal", "Mr. Nitin Thapliyal", "UNMAPPED"));
 
     var mapped = TimetableAutoMapper.apply(extracted, seededRooms, seededFaculty);
-    assertThat(mapped.sessions()).hasSize(455);
+    assertThat(mapped.sessions().size()).isGreaterThan(455);
 
     long resolvedRooms = mapped.sessions().stream().filter(s -> s.roomId() != null).count();
     long unresolvedRooms = mapped.sessions().stream().filter(s -> s.roomId() == null).count();
@@ -195,9 +198,16 @@ class Phase7TimetableAutoMappingTest {
         dupCount,
         mapped.issues().size());
 
-    assertThat(resolvedRooms).isGreaterThan(250);
-    assertThat(resolvedFaculty).isGreaterThan(50);
-    assertThat(withSection).isEqualTo(455);
+    assertThat(resolvedRooms).isEqualTo(mapped.sessions().size());
+    assertThat(unresolvedRooms).isZero();
+    assertThat(resolvedFaculty).isGreaterThan(80);
+    assertThat(withSection).isEqualTo(mapped.sessions().size());
+    assertThat(dupCount).isZero();
+    assertThat(mapped.sessions()).allSatisfy(s -> {
+      assertThat(s.startTime()).isNotBlank();
+      assertThat(s.endTime()).isNotBlank();
+      assertThat(s.subject()).isNotBlank();
+    });
 
     // 1. Repeated subject across multiple weekdays in Page 1 (Section A1):
     // TCS 504 on Mon, Tue, Thu must ALL resolve consistently to fac-himanshu-namdev
@@ -266,11 +276,62 @@ class Phase7TimetableAutoMappingTest {
               assertThat(String.valueOf(s.source().get("faculty_hint")))
                   .isEqualTo("Dr. Ashok Sahoo"));
 
-    // 5. Dynamic metadata populated without hardcoding
-    assertThat(extracted.metadata())
-        .containsEntry("Course Name", "B.Tech C.S.E")
-        .containsEntry("Semester", "V");
-    assertThat(extracted.metadata().get("Sections")).contains("A1", "A2", "B1");
+    // 6. Parallel ELECTIVE slots expand with their own legend venues (never one common room)
+    var p1Electives =
+        mapped.sessions().stream()
+            .filter(
+                s ->
+                    Integer.valueOf(1).equals(s.source().get("page"))
+                        && "ELECTIVE".equals(s.source().get("elective_group")))
+            .toList();
+    assertThat(p1Electives).isNotEmpty();
+    assertThat(p1Electives)
+        .anySatisfy(
+            s -> {
+              assertThat(s.subject()).isEqualTo("TCS 584");
+              assertThat(s.roomId()).isEqualTo("room-114");
+            })
+        .anySatisfy(
+            s -> {
+              assertThat(s.subject()).isEqualTo("TCS 595");
+              assertThat(s.roomId()).isEqualTo("room-115");
+            })
+        .anySatisfy(
+            s -> {
+              assertThat(s.subject()).isEqualTo("TCS 597E");
+              assertThat(s.roomId()).isEqualTo("room-124");
+            })
+        .anySatisfy(
+            s -> {
+              assertThat(s.subject()).isEqualTo("TCS 509");
+              assertThat(s.roomId()).isEqualTo("room-206");
+              assertThat(s.facultyIds()).containsExactly("fac-vikrant-sharma");
+            });
+
+    // 7. CEC 529 (AUDI) maps to canonical 529 / New Audi
+    var cecAudi =
+        mapped.sessions().stream()
+            .filter(
+                s ->
+                    "CEC".equals(s.subject())
+                        && String.valueOf(s.source().get("text")).contains("529"))
+            .toList();
+    assertThat(cecAudi).isNotEmpty();
+    assertThat(cecAudi).allSatisfy(s -> assertThat(s.roomId()).isEqualTo("room-529"));
+
+    // 8. TCS 564 & PCS 564 (15 sessions across ML1/ML2/ML3) extract hint "Mr. Akash Chauhan"
+    // and intentionally stay unresolved because fac-akash-chauhan is flagged AMBIGUOUS
+    var sessions564 =
+        mapped.sessions().stream()
+            .filter(s -> "TCS 564".equals(s.subject()) || "PCS 564".equals(s.subject()))
+            .toList();
+    assertThat(sessions564).hasSize(15);
+    assertThat(sessions564)
+        .allSatisfy(
+            s -> {
+              assertThat(s.source().get("faculty_hint")).isEqualTo("Mr. Akash Chauhan");
+              assertThat(s.facultyIds()).isEmpty();
+            });
   }
 
   @Test

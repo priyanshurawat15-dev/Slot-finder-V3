@@ -4,6 +4,7 @@ import { api } from "../lib/api";
 import type { AuditLogEntry, OverviewSummary, Room } from "../lib/types";
 import { ErrorText, Loading, Notice, PageHeading } from "../components/ui";
 import { SelectField } from "../components/SelectField";
+import { roomKindName } from "../lib/format";
 export function RoomRegister() {
   const [rooms, setRooms] = useState<Room[]>([]);
   const [overview, setOverview] = useState<OverviewSummary | null>(null);
@@ -450,9 +451,7 @@ export function RoomRegister() {
                   </td>
                   <td>{room.building || "—"}</td>
                   <td>{room.floor || "Not confirmed"}</td>
-                  <td>
-                    {room.kind === "LT" ? "Lecture theatre" : "Classroom"}
-                  </td>
+                  <td>{roomKindName(room.kind)}</td>
                   <td>
                     {room.capacity === null ? "—" : `${room.capacity} seats`}
                   </td>

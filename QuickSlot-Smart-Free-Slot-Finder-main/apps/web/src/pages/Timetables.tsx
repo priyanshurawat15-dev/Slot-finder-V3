@@ -9,7 +9,12 @@ import {
 } from "lucide-react";
 import { FacultyDirectory } from "../features/timetables/FacultyDirectory";
 import { api } from "../lib/api";
-import type { ImportSession, ImportVersion, Room } from "../lib/types";
+import type {
+  FacultyDirectoryEntry,
+  ImportSession,
+  ImportVersion,
+  Room,
+} from "../lib/types";
 import { campusToday } from "../lib/format";
 import {
   Empty,
@@ -20,7 +25,7 @@ import {
   Status,
 } from "../components/ui";
 export function Timetables() {
-  const [faculty, setFaculty] = useState<{ id: string; name: string }[]>([]);
+  const [faculty, setFaculty] = useState<FacultyDirectoryEntry[]>([]);
   const [versions, setVersions] = useState<ImportVersion[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [selected, setSelected] = useState<ImportVersion | null>(null);
@@ -218,10 +223,68 @@ export function Timetables() {
           )}
           <FacultyDirectory
             faculty={faculty}
-            onCreated={(person) =>
-              setFaculty((current) => [...current, person])
-            }
+            onCreated={async (person) => {
+              setFaculty((current) => [...current, person]);
+              if (selected && selected.status !== "PUBLISHED") {
+                const refreshed = await api.version(selected.id);
+                setSelected(refreshed);
+                setSessions(refreshed.sessions || []);
+              }
+            }}
+            onUpdated={async (person) => {
+              setFaculty((current) =>
+                current.map((f) => (f.id === person.id ? person : f)),
+              );
+              if (selected && selected.status !== "PUBLISHED") {
+                const refreshed = await api.version(selected.id);
+                setSelected(refreshed);
+                setSessions(refreshed.sessions || []);
+              }
+            }}
+            onMapped={async (removedId, target) => {
+              setFaculty((current) =>
+                current
+                  .filter((f) => f.id !== removedId)
+                  .map((f) => (f.id === target.id ? target : f)),
+              );
+              if (selected && selected.status !== "PUBLISHED") {
+                const refreshed = await api.version(selected.id);
+                setSelected(refreshed);
+                setSessions(refreshed.sessions || []);
+              }
+            }}
           />
+          {selected.status !== "PUBLISHED" && (
+            <div style={{ marginBottom: "0.75rem" }}>
+              <button
+                type="button"
+                className="button button-outline button-small"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  setError(null);
+                  try {
+                    const remapped = await api.remapTimetable(selected.id);
+                    setSelected(remapped);
+                    setSessions(remapped.sessions || []);
+                    const resolvedCount = (remapped.sessions || []).filter(
+                      (s) => Boolean(s.room_id),
+                    ).length;
+                    setSuccess(
+                      `Auto-mapping complete: ${resolvedCount} of ${(remapped.sessions || []).length} sessions have assigned rooms.`,
+                    );
+                    await load();
+                  } catch (e) {
+                    setError(e);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Re-run auto-mapping
+              </button>
+            </div>
+          )}
           <SessionReviewTable
             sessions={sessions}
             rooms={rooms}

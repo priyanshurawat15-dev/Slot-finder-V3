@@ -1,15 +1,82 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { api } from "../../lib/api";
+import type {
+  FacultyDirectoryEntry,
+  FacultyResolutionCandidates,
+} from "../../lib/types";
 import { ErrorText } from "../../components/ui";
+
+type StatusFilter = "ALL" | "PENDING" | "VERIFIED" | "AMBIGUOUS";
+
 export function FacultyDirectory({
   faculty,
   onCreated,
+  onUpdated,
+  onMapped,
 }: {
-  faculty: { id: string; name: string }[];
-  onCreated(person: { id: string; name: string }): void;
+  faculty: FacultyDirectoryEntry[];
+  onCreated(person: FacultyDirectoryEntry): void;
+  onUpdated?(person: FacultyDirectoryEntry): void;
+  onMapped?(removedId: string, target: FacultyDirectoryEntry): void;
 }) {
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [page, setPage] = useState(0);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [mappingId, setMappingId] = useState<string | null>(null);
+  const [mapTargetId, setMapTargetId] = useState("");
+  const [resolving, setResolving] =
+    useState<FacultyResolutionCandidates | null>(null);
+  const [resolveUserId, setResolveUserId] = useState("");
+  const [resolveNotes, setResolveNotes] = useState("");
+  const pageSize = 10;
+
+  const pendingCount = useMemo(
+    () => faculty.filter((f) => f.verification_status === "PENDING").length,
+    [faculty],
+  );
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return faculty.filter((person) => {
+      if (
+        statusFilter === "PENDING" &&
+        person.verification_status !== "PENDING"
+      ) {
+        return false;
+      }
+      if (
+        statusFilter === "VERIFIED" &&
+        person.verification_status === "PENDING"
+      ) {
+        return false;
+      }
+      if (statusFilter === "AMBIGUOUS" && person.mapping_status !== "AMBIGUOUS") {
+        return false;
+      }
+      if (!q) return true;
+      const subjects = (person.discovered_subjects || []).join(" ").toLowerCase();
+      const sections = (person.discovered_sections || []).join(" ").toLowerCase();
+      return (
+        person.name.toLowerCase().includes(q) ||
+        person.id.toLowerCase().includes(q) ||
+        (person.initials || "").toLowerCase().includes(q) ||
+        subjects.includes(q) ||
+        sections.includes(q)
+      );
+    });
+  }, [faculty, search, statusFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages - 1);
+  const pageItems = filtered.slice(
+    safePage * pageSize,
+    safePage * pageSize + pageSize,
+  );
+
   const create = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -29,15 +96,432 @@ export function FacultyDirectory({
       setBusy(false);
     }
   };
+
+  const verifyOrSave = async (
+    id: string,
+    payload: { name?: string; verification_status?: "PENDING" | "VERIFIED" },
+  ) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.updateFaculty(id, payload);
+      setEditingId(null);
+      if (onUpdated) onUpdated(updated);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const mapToExisting = async (sourceId: string, targetId: string) => {
+    if (!targetId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updatedTarget = await api.mapFaculty(sourceId, targetId);
+      setMappingId(null);
+      setMapTargetId("");
+      if (onMapped) onMapped(sourceId, updatedTarget);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const verifiedTargets = useMemo(
+    () => faculty.filter((f) => f.verification_status !== "PENDING"),
+    [faculty],
+  );
+
+  const openResolveAmbiguous = async (id: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await api.facultyCandidates(id);
+      setResolving(data);
+      setResolveUserId("");
+      setResolveNotes("");
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitResolveAmbiguous = async (targetStatus: "UNMAPPED" | "MAPPED") => {
+    if (!resolving) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.resolveFacultyMapping(resolving.faculty.id, {
+        target_status: targetStatus,
+        user_id: targetStatus === "MAPPED" ? resolveUserId : undefined,
+        notes: resolveNotes.trim() || undefined,
+      });
+      setResolving(null);
+      if (onUpdated) onUpdated(updated);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <details className="faculty-directory">
+    <details className="faculty-directory" open={pendingCount > 0}>
       <summary>
-        Faculty directory ({faculty.length}) · add a missing teacher
+        Faculty directory ({faculty.length})
+        {pendingCount > 0 ? ` · ${pendingCount} pending verification` : ""} ·
+        manage &amp; add teachers
       </summary>
       <p>
-        Faculty records identify timetable teachers. They do not create login
-        accounts. Select one or more mapped teachers for each session below.
+        Faculty records identify timetable teachers without creating login
+        accounts. Auto-discovered teachers start as <strong>PENDING</strong>;
+        verifying them re-runs eligible draft session mappings.
       </p>
+
+      {!!error && <ErrorText error={error} />}
+
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "0.5rem",
+          marginBottom: "0.75rem",
+          alignItems: "center",
+        }}
+      >
+        <input
+          type="search"
+          aria-label="Search faculty directory"
+          placeholder="Search name, ID, initials, subject, or section..."
+          value={search}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPage(0);
+          }}
+        />
+        <select
+          aria-label="Filter faculty status"
+          value={statusFilter}
+          onChange={(e) => {
+            setStatusFilter(e.target.value as StatusFilter);
+            setPage(0);
+          }}
+        >
+          <option value="ALL">All ({faculty.length})</option>
+          <option value="PENDING">Pending ({pendingCount})</option>
+          <option value="VERIFIED">
+            Verified ({faculty.length - pendingCount})
+          </option>
+          <option value="AMBIGUOUS">Ambiguous</option>
+        </select>
+      </div>
+
+      {pageItems.length > 0 && (
+        <div style={{ overflowX: "auto", marginBottom: "0.75rem" }}>
+          <table className="data-table" style={{ fontSize: "0.85rem" }}>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Initials</th>
+                <th>Status</th>
+                <th>Discovered subjects</th>
+                <th>Sections</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pageItems.map((person) => {
+                const isEditing = editingId === person.id;
+                const isPending = person.verification_status === "PENDING";
+                return (
+                  <tr key={person.id}>
+                    <td>
+                      {isEditing ? (
+                        <input
+                          aria-label={`Edit name for ${person.name}`}
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                        />
+                      ) : (
+                        <>
+                          <strong>{person.name}</strong>
+                          <div>
+                            <small>{person.id}</small>
+                          </div>
+                        </>
+                      )}
+                    </td>
+                    <td>{person.initials || "—"}</td>
+                    <td>
+                      <span>
+                        {person.verification_status || "VERIFIED"}
+                        {person.mapping_status === "MAPPED"
+                          ? " · MAPPED"
+                          : person.mapping_status === "AMBIGUOUS"
+                            ? " · AMBIGUOUS"
+                            : ""}
+                      </span>
+                    </td>
+                    <td>
+                      {(person.discovered_subjects || []).length > 0
+                        ? person.discovered_subjects!.join(", ")
+                        : "—"}
+                    </td>
+                    <td>
+                      {(person.discovered_sections || []).length > 0
+                        ? person.discovered_sections!.join(", ")
+                        : "—"}
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", gap: "0.35rem", flexWrap: "wrap" }}>
+                        {isPending && (
+                          <button
+                            type="button"
+                            className="button button-outline button-small"
+                            disabled={busy}
+                            onClick={() =>
+                              verifyOrSave(person.id, {
+                                verification_status: "VERIFIED",
+                              })
+                            }
+                          >
+                            Verify
+                          </button>
+                        )}
+                        {person.mapping_status === "AMBIGUOUS" && (
+                          <button
+                            type="button"
+                            className="button button-outline button-small"
+                            disabled={busy}
+                            onClick={() => openResolveAmbiguous(person.id)}
+                          >
+                            Resolve ambiguous
+                          </button>
+                        )}
+                        {isPending && verifiedTargets.length > 0 && (
+                          mappingId === person.id ? (
+                            <>
+                              <select
+                                aria-label={`Map ${person.name} to existing faculty`}
+                                value={mapTargetId}
+                                onChange={(e) => setMapTargetId(e.target.value)}
+                              >
+                                <option value="">Select existing…</option>
+                                {verifiedTargets
+                                  .filter((t) => t.id !== person.id)
+                                  .map((t) => (
+                                    <option key={t.id} value={t.id}>
+                                      {t.name}
+                                    </option>
+                                  ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="button button-outline button-small"
+                                disabled={busy || !mapTargetId}
+                                onClick={() => mapToExisting(person.id, mapTargetId)}
+                              >
+                                Map
+                              </button>
+                              <button
+                                type="button"
+                                className="text-link"
+                                disabled={busy}
+                                onClick={() => {
+                                  setMappingId(null);
+                                  setMapTargetId("");
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="text-link"
+                              disabled={busy}
+                              onClick={() => {
+                                setMappingId(person.id);
+                                setMapTargetId("");
+                              }}
+                            >
+                              Map to existing
+                            </button>
+                          )
+                        )}
+                        {isEditing ? (
+                          <>
+                            <button
+                              type="button"
+                              className="button button-outline button-small"
+                              disabled={busy || !editName.trim()}
+                              onClick={() =>
+                                verifyOrSave(person.id, {
+                                  name: editName.trim(),
+                                })
+                              }
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              className="text-link"
+                              disabled={busy}
+                              onClick={() => setEditingId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="text-link"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditingId(person.id);
+                              setEditName(person.name);
+                            }}
+                          >
+                            Edit
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          {totalPages > 1 && (
+            <div
+              style={{
+                display: "flex",
+                gap: "0.5rem",
+                justifyContent: "flex-end",
+                alignItems: "center",
+                marginTop: "0.5rem",
+              }}
+            >
+              <button
+                type="button"
+                className="button button-outline button-small"
+                disabled={safePage === 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+              >
+                Previous
+              </button>
+              <span>
+                Page {safePage + 1} of {totalPages}
+              </span>
+              <button
+                type="button"
+                className="button button-outline button-small"
+                disabled={safePage >= totalPages - 1}
+                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+              >
+                Next
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {resolving && (
+        <div
+          role="region"
+          aria-label="Resolve ambiguous faculty mapping"
+          style={{
+            border: "1px solid #d1d5db",
+            borderRadius: "0.5rem",
+            padding: "0.75rem",
+            marginBottom: "0.75rem",
+          }}
+        >
+          <strong>
+            Resolve ambiguous mapping: {resolving.faculty.name} (
+            {resolving.faculty.id})
+          </strong>
+          {resolving.mapping_notes && (
+            <p style={{ margin: "0.35rem 0" }}>
+              <small>{resolving.mapping_notes}</small>
+            </p>
+          )}
+          <div style={{ margin: "0.5rem 0" }}>
+            <small>
+              <strong>Conflicting directory candidates:</strong>{" "}
+              {resolving.conflicting_faculty.length > 0
+                ? resolving.conflicting_faculty
+                    .map(
+                      (c) =>
+                        `${c.name} (${c.id} · ${c.mapping_status || "UNMAPPED"})`,
+                    )
+                    .join("; ")
+                : "None"}
+            </small>
+          </div>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: "0.5rem",
+              alignItems: "center",
+              marginTop: "0.5rem",
+            }}
+          >
+            <input
+              type="text"
+              placeholder="Optional resolution note..."
+              value={resolveNotes}
+              onChange={(e) => setResolveNotes(e.target.value)}
+            />
+            <button
+              type="button"
+              className="button button-outline button-small"
+              disabled={busy}
+              onClick={() => submitResolveAmbiguous("UNMAPPED")}
+            >
+              Confirm distinct faculty &amp; remap drafts
+            </button>
+            {resolving.candidate_users.length > 0 && (
+              <>
+                <select
+                  aria-label="Select verified user account"
+                  value={resolveUserId}
+                  onChange={(e) => setResolveUserId(e.target.value)}
+                >
+                  <option value="">Link to user account…</option>
+                  {resolving.candidate_users.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.full_name} ({u.role})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="button button-outline button-small"
+                  disabled={busy || !resolveUserId}
+                  onClick={() => submitResolveAmbiguous("MAPPED")}
+                >
+                  Link account &amp; remap drafts
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="text-link"
+              disabled={busy}
+              onClick={() => setResolving(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
       <form className="stack-form" onSubmit={create}>
         <div className="form-columns">
           <label>
@@ -54,7 +538,6 @@ export function FacultyDirectory({
             <input name="name" required maxLength={150} />
           </label>
         </div>
-        {!!error && <ErrorText error={error} />}
         <button className="button button-outline button-small" disabled={busy}>
           Add faculty record
         </button>
