@@ -212,7 +212,7 @@ public class TimetableService implements TimetableLookup {
     } catch (IOException | RuntimeException error) {
       throw new ApiException(422, "Timetable extraction failed: " + error.getMessage());
     }
-    discovery.discoverAndSync(extracted.sessions(), user);
+    discovery.discoverAndSync(extracted.sessions(), safeName, user);
     extracted = applyAutoMapping(extracted, user.campusId());
     var issues = new ArrayList<>(extracted.issues());
     if (!extracted.metadata().isEmpty()) {
@@ -927,7 +927,8 @@ public class TimetableService implements TimetableLookup {
   public List<Map<String, Object>> teachers(AuthenticatedUser user) {
     return jdbc.query(
         "SELECT tf.id, tf.name, tf.verification_status, tf.normalized_name, tf.initials, tf.source, "
-            + "tf.discovered_subjects, tf.discovered_sections, "
+            + "tf.discovered_subjects, tf.discovered_sections, tf.evidence_sources, "
+            + "tf.verification_reason, tf.evidence_confirmed_at, tf.verified_at, "
             + "COALESCE(fam.status, 'UNMAPPED') AS mapping_status, fam.user_id AS mapped_user_id "
             + "FROM timetable_faculty tf "
             + "LEFT JOIN faculty_account_mappings fam ON fam.timetable_faculty_id = tf.id "
@@ -954,6 +955,16 @@ public class TimetableService implements TimetableLookup {
                       ? row.getString("discovered_sections")
                       : "[]",
                   new TypeReference<List<String>>() {}));
+          item.put(
+              "evidence_sources",
+              decode(
+                  row.getString("evidence_sources") != null
+                      ? row.getString("evidence_sources")
+                      : "[]",
+                  new TypeReference<List<String>>() {}));
+          item.put("verification_reason", row.getString("verification_reason"));
+          item.put("evidence_confirmed_at", row.getObject("evidence_confirmed_at", OffsetDateTime.class));
+          item.put("verified_at", row.getObject("verified_at", OffsetDateTime.class));
           item.put("mapping_status", row.getString("mapping_status"));
           item.put("mapped_user_id", row.getString("mapped_user_id"));
           return item;
@@ -974,13 +985,14 @@ public class TimetableService implements TimetableLookup {
     String init = TimetableAutoMapper.initialsOf(cleanName);
     int added =
         jdbc.update(
-            "INSERT INTO timetable_faculty(id,campus_id,name,verification_status,normalized_name,initials,source) "
-                + "VALUES (?,?,?,'VERIFIED',?,?,'DIRECTORY') ON CONFLICT DO NOTHING",
+            "INSERT INTO timetable_faculty(id,campus_id,name,verification_status,normalized_name,initials,source,verification_reason,verified_at,verified_by) "
+                + "VALUES (?,?,?,'VERIFIED',?,?,'DIRECTORY','Added manually to faculty directory',now(),?) ON CONFLICT DO NOTHING",
             facultyId,
             user.campusId(),
             cleanName,
             norm,
-            init);
+            init,
+            user.id());
     if (added == 0) throw new ApiException(409, "Faculty ID already exists");
     jdbc.update(
         "INSERT INTO faculty_account_mappings(timetable_faculty_id, status, notes) "
@@ -999,7 +1011,7 @@ public class TimetableService implements TimetableLookup {
       String facultyId, String name, String verificationStatus, AuthenticatedUser user) {
     var existing =
         jdbc.queryForList(
-            "SELECT id, name, verification_status FROM timetable_faculty WHERE id=? AND campus_id=?",
+            "SELECT id, name, verification_status, verification_reason FROM timetable_faculty WHERE id=? AND campus_id=?",
             facultyId,
             user.campusId());
     if (existing.isEmpty()) throw new ApiException(404, "Faculty record not found");
@@ -1011,23 +1023,70 @@ public class TimetableService implements TimetableLookup {
         verificationStatus != null && !verificationStatus.isBlank()
             ? verificationStatus.strip().toUpperCase(Locale.ROOT)
             : String.valueOf(existing.get(0).get("verification_status"));
-    if (!Set.of("PENDING", "VERIFIED").contains(newStatus)) {
-      throw new ApiException(422, "Verification status must be PENDING or VERIFIED");
+    if (!Set.of("PENDING", "TIMETABLE_CONFIRMED", "VERIFIED").contains(newStatus)) {
+      throw new ApiException(
+          422, "Verification status must be PENDING, TIMETABLE_CONFIRMED, or VERIFIED");
     }
 
     String norm = TimetableAutoMapper.normalizePersonName(newName);
     String init = TimetableAutoMapper.initialsOf(newName);
-    jdbc.update(
-        "UPDATE timetable_faculty SET name=?, normalized_name=?, initials=?, verification_status=? "
-            + "WHERE id=? AND campus_id=?",
-        newName,
-        norm,
-        init,
-        newStatus,
-        facultyId,
-        user.campusId());
+    String currentReason =
+        existing.get(0).get("verification_reason") != null
+            ? String.valueOf(existing.get(0).get("verification_reason"))
+            : "";
+    String nextReason = currentReason;
+    if ("TIMETABLE_CONFIRMED".equals(newStatus)) {
+      if (currentReason.isBlank() || currentReason.contains("pending confirmation")) {
+        nextReason = "Confirmed from timetable evidence by admin";
+      }
+      jdbc.update(
+          "UPDATE timetable_faculty SET name=?, normalized_name=?, initials=?, verification_status=?, "
+              + "verification_reason=?, evidence_confirmed_at=COALESCE(evidence_confirmed_at, now()), "
+              + "evidence_confirmed_by=COALESCE(evidence_confirmed_by, ?) "
+              + "WHERE id=? AND campus_id=?",
+          newName,
+          norm,
+          init,
+          newStatus,
+          nextReason,
+          user.id(),
+          facultyId,
+          user.campusId());
+    } else if ("VERIFIED".equals(newStatus)) {
+      if (currentReason.isBlank()
+          || currentReason.contains("pending confirmation")
+          || currentReason.contains("Confirmed from timetable evidence")) {
+        nextReason = "Institutionally verified by admin";
+      }
+      jdbc.update(
+          "UPDATE timetable_faculty SET name=?, normalized_name=?, initials=?, verification_status=?, "
+              + "verification_reason=?, verified_at=COALESCE(verified_at, now()), "
+              + "verified_by=COALESCE(verified_by, ?) "
+              + "WHERE id=? AND campus_id=?",
+          newName,
+          norm,
+          init,
+          newStatus,
+          nextReason,
+          user.id(),
+          facultyId,
+          user.campusId());
+    } else {
+      jdbc.update(
+          "UPDATE timetable_faculty SET name=?, normalized_name=?, initials=?, verification_status=? "
+              + "WHERE id=? AND campus_id=?",
+          newName,
+          norm,
+          init,
+          newStatus,
+          facultyId,
+          user.campusId());
+    }
 
-    int remappedDrafts = "VERIFIED".equals(newStatus) ? remapDraftsForCampus(user) : 0;
+    int remappedDrafts =
+        ("VERIFIED".equals(newStatus) || "TIMETABLE_CONFIRMED".equals(newStatus))
+            ? remapDraftsForCampus(user)
+            : 0;
     audit.record(
         user,
         "faculty.updated",
@@ -1037,6 +1096,84 @@ public class TimetableService implements TimetableLookup {
         .filter(t -> facultyId.equals(t.get("id")))
         .findFirst()
         .orElse(Map.of("id", facultyId, "name", newName, "verification_status", newStatus));
+  }
+
+  /**
+   * Bulk-confirms unambiguous PENDING faculty records that have timetable evidence into
+   * TIMETABLE_CONFIRMED (never VERIFIED). Ambiguous, conflicting, or evidence-free records
+   * are skipped for manual review.
+   */
+  @Transactional
+  public Map<String, Object> bulkConfirmEvidence(
+      List<String> requestedIds, AuthenticatedUser user) {
+    var all = teachers(user);
+    Map<String, Integer> normCounts = new HashMap<>();
+    for (var t : all) {
+      String norm =
+          TimetableAutoMapper.normalizePersonName(String.valueOf(t.get("name")));
+      if (!norm.isBlank()) {
+        normCounts.merge(norm, 1, Integer::sum);
+      }
+    }
+
+    Set<String> filterIds =
+        requestedIds != null && !requestedIds.isEmpty() ? Set.copyOf(requestedIds) : null;
+    List<String> confirmedIds = new ArrayList<>();
+    List<String> skippedIds = new ArrayList<>();
+
+    for (var t : all) {
+      String fid = String.valueOf(t.get("id"));
+      if (filterIds != null && !filterIds.contains(fid)) continue;
+      if (!"PENDING".equals(String.valueOf(t.get("verification_status")))) continue;
+
+      String norm =
+          TimetableAutoMapper.normalizePersonName(String.valueOf(t.get("name")));
+      String mappingStatus = String.valueOf(t.get("mapping_status"));
+      @SuppressWarnings("unchecked")
+      List<String> subjects = (List<String>) t.getOrDefault("discovered_subjects", List.of());
+      @SuppressWarnings("unchecked")
+      List<String> evidence = (List<String>) t.getOrDefault("evidence_sources", List.of());
+
+      boolean hasEvidence = !subjects.isEmpty() || !evidence.isEmpty();
+      boolean uniqueName = !norm.isBlank() && normCounts.getOrDefault(norm, 0) == 1;
+      boolean notAmbiguous = !"AMBIGUOUS".equalsIgnoreCase(mappingStatus);
+
+      if (hasEvidence && uniqueName && notAmbiguous) {
+        jdbc.update(
+            "UPDATE timetable_faculty SET verification_status='TIMETABLE_CONFIRMED', "
+                + "verification_reason='Bulk confirmed from unambiguous timetable PDF evidence', "
+                + "evidence_confirmed_at=COALESCE(evidence_confirmed_at, now()), "
+                + "evidence_confirmed_by=COALESCE(evidence_confirmed_by, ?) "
+                + "WHERE id=? AND campus_id=?",
+            user.id(),
+            fid,
+            user.campusId());
+        confirmedIds.add(fid);
+      } else {
+        skippedIds.add(fid);
+      }
+    }
+
+    int remappedDrafts = confirmedIds.isEmpty() ? 0 : remapDraftsForCampus(user);
+    if (!confirmedIds.isEmpty()) {
+      audit.record(
+          user,
+          "faculty.bulk_timetable_confirmed",
+          user.campusId(),
+          Map.of(
+              "confirmed_count", confirmedIds.size(),
+              "confirmed_ids", confirmedIds,
+              "skipped_ids", skippedIds,
+              "remapped_drafts", remappedDrafts));
+    }
+
+    Map<String, Object> result = new LinkedHashMap<>();
+    result.put("confirmed_count", confirmedIds.size());
+    result.put("confirmed_ids", confirmedIds);
+    result.put("skipped_ids", skippedIds);
+    result.put("remapped_drafts", remappedDrafts);
+    result.put("faculty", teachers(user));
+    return result;
   }
 
   /**

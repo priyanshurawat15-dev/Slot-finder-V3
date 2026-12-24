@@ -38,6 +38,8 @@ public class TimetableController {
 
   public record FacultyResolveMappingInput(String targetStatus, String userId, String notes) {}
 
+  public record BulkConfirmInput(List<String> facultyIds) {}
+
   public record PublishInput(Integer expectedRevision) {}
 
   @GetMapping
@@ -110,6 +112,13 @@ public class TimetableController {
       HttpServletRequest request) {
     return service.resolveFacultyMapping(
         id, payload.targetStatus(), payload.userId(), payload.notes(), auth.admin(request));
+  }
+
+  @PostMapping("/faculty/bulk-confirm")
+  public Object bulkConfirmFaculty(
+      @RequestBody(required = false) BulkConfirmInput payload, HttpServletRequest request) {
+    return service.bulkConfirmEvidence(
+        payload != null ? payload.facultyIds() : List.of(), auth.admin(request));
   }
 
   @PostMapping("/{id}/remap")

@@ -159,14 +159,26 @@ export interface ImportSession {
 export interface FacultyDirectoryEntry {
   id: string;
   name: string;
-  verification_status?: "PENDING" | "VERIFIED";
+  verification_status?: "PENDING" | "TIMETABLE_CONFIRMED" | "VERIFIED";
   normalized_name?: string;
   initials?: string;
   source?: string;
   discovered_subjects?: string[];
   discovered_sections?: string[];
+  evidence_sources?: string[];
+  verification_reason?: string;
+  evidence_confirmed_at?: string | null;
+  verified_at?: string | null;
   mapping_status?: "MAPPED" | "UNMAPPED" | "AMBIGUOUS";
   mapped_user_id?: string | null;
+}
+
+export interface BulkConfirmFacultyResult {
+  confirmed_count: number;
+  confirmed_ids: string[];
+  skipped_ids: string[];
+  remapped_drafts: number;
+  faculty: FacultyDirectoryEntry[];
 }
 
 export interface FacultyResolutionCandidates {

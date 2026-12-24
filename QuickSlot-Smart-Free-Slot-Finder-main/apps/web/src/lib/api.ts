@@ -28,6 +28,7 @@ import type {
   RoomVerificationInput,
   FacultyMapping,
   FacultyDirectoryEntry,
+  BulkConfirmFacultyResult,
   FacultyResolutionCandidates,
   PilotVerificationReport,
 } from "./types";
@@ -205,11 +206,19 @@ export const api = {
     }),
   updateFaculty: (
     id: string,
-    payload: { name?: string; verification_status?: "PENDING" | "VERIFIED" },
+    payload: {
+      name?: string;
+      verification_status?: "PENDING" | "TIMETABLE_CONFIRMED" | "VERIFIED";
+    },
   ) =>
     send<FacultyDirectoryEntry>(`/timetables/faculty/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
+    }),
+  bulkConfirmFaculty: (facultyIds: string[] = []) =>
+    send<BulkConfirmFacultyResult>("/timetables/faculty/bulk-confirm", {
+      method: "POST",
+      body: JSON.stringify({ faculty_ids: facultyIds }),
     }),
   mapFaculty: (sourceId: string, targetFacultyId: string) =>
     send<FacultyDirectoryEntry>(
