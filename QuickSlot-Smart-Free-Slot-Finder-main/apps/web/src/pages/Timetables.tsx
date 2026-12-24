@@ -253,6 +253,14 @@ export function Timetables() {
                 setSessions(refreshed.sessions || []);
               }
             }}
+            onBulkConfirmed={async (nextFaculty) => {
+              setFaculty(nextFaculty);
+              if (selected && selected.status !== "PUBLISHED") {
+                const refreshed = await api.version(selected.id);
+                setSelected(refreshed);
+                setSessions(refreshed.sessions || []);
+              }
+            }}
           />
           {selected.status !== "PUBLISHED" && (
             <div style={{ marginBottom: "0.75rem" }}>

@@ -92,12 +92,22 @@ public class FacultyDiscoveryService {
 
   @Transactional
   public int discoverAndSync(List<Session> sessions, AuthenticatedUser user) {
+    return discoverAndSync(sessions, null, user);
+  }
+
+  @Transactional
+  public int discoverAndSync(
+      List<Session> sessions, String sourceFilename, AuthenticatedUser user) {
     List<DiscoveredTeacher> discovered = extractFromSessions(sessions);
     if (discovered.isEmpty()) return 0;
 
+    String cleanSource =
+        sourceFilename != null && !sourceFilename.isBlank() ? sourceFilename.strip() : "";
+
     var existingRows =
         jdbc.queryForList(
-            "SELECT id, name, normalized_name, verification_status, discovered_subjects, discovered_sections "
+            "SELECT id, name, normalized_name, verification_status, discovered_subjects, "
+                + "discovered_sections, evidence_sources, verification_reason "
                 + "FROM timetable_faculty WHERE campus_id=?",
             user.campusId());
 
@@ -123,36 +133,66 @@ public class FacultyDiscoveryService {
       if (matches.size() == 1) {
         var existing = matches.get(0);
         String existingId = String.valueOf(existing.get("id"));
+        String status = String.valueOf(existing.get("verification_status"));
+        String currentReason =
+            existing.get("verification_reason") != null
+                ? String.valueOf(existing.get("verification_reason"))
+                : "";
         Set<String> mergedSubjects =
             new LinkedHashSet<>(decodeList(existing.get("discovered_subjects")));
         mergedSubjects.addAll(teacher.subjects());
         Set<String> mergedSections =
             new LinkedHashSet<>(decodeList(existing.get("discovered_sections")));
         mergedSections.addAll(teacher.sections());
+        Set<String> mergedEvidence =
+            new LinkedHashSet<>(decodeList(existing.get("evidence_sources")));
+        if (!cleanSource.isEmpty()) {
+          mergedEvidence.add(cleanSource);
+        }
+        String nextReason = currentReason;
+        if (currentReason.isBlank()) {
+          nextReason =
+              "VERIFIED".equals(status)
+                  ? "Exact normalized name match with existing VERIFIED directory record"
+                  : "Exact normalized name match with timetable evidence; pending confirmation";
+        }
         jdbc.update(
             "UPDATE timetable_faculty SET normalized_name=?, initials=COALESCE(NULLIF(initials,''),?), "
-                + "discovered_subjects=?::jsonb, discovered_sections=?::jsonb WHERE id=?",
+                + "discovered_subjects=?::jsonb, discovered_sections=?::jsonb, "
+                + "evidence_sources=?::jsonb, verification_reason=? WHERE id=?",
             teacher.normalizedName(),
             teacher.initials(),
             encode(List.copyOf(mergedSubjects)),
             encode(List.copyOf(mergedSections)),
+            encode(List.copyOf(mergedEvidence)),
+            nextReason,
             existingId);
       } else if (matches.isEmpty()) {
         String newId = uniqueSlugId(teacher.normalizedName(), usedIds);
         usedIds.add(newId);
+        List<String> evidence = cleanSource.isEmpty() ? List.of() : List.of(cleanSource);
+        String reason =
+            cleanSource.isEmpty()
+                ? "Discovered from timetable PDF legend; pending confirmation"
+                : "Discovered in " + cleanSource + " legend; pending confirmation";
+        if (reason.length() > 255) reason = reason.substring(0, 255);
         jdbc.update(
-            "INSERT INTO timetable_faculty(id, campus_id, name, verification_status, normalized_name, initials, source, discovered_subjects, discovered_sections) "
-                + "VALUES (?, ?, ?, 'PENDING', ?, ?, 'PDF_DISCOVERY', ?::jsonb, ?::jsonb) ON CONFLICT DO NOTHING",
+            "INSERT INTO timetable_faculty(id, campus_id, name, verification_status, normalized_name, "
+                + "initials, source, discovered_subjects, discovered_sections, evidence_sources, verification_reason) "
+                + "VALUES (?, ?, ?, 'PENDING', ?, ?, 'PDF_DISCOVERY', ?::jsonb, ?::jsonb, ?::jsonb, ?) "
+                + "ON CONFLICT DO NOTHING",
             newId,
             user.campusId(),
             teacher.displayName(),
             teacher.normalizedName(),
             teacher.initials(),
             encode(List.copyOf(teacher.subjects())),
-            encode(List.copyOf(teacher.sections())));
+            encode(List.copyOf(teacher.sections())),
+            encode(evidence),
+            reason);
         jdbc.update(
             "INSERT INTO faculty_account_mappings(timetable_faculty_id, status, notes) "
-                + "VALUES (?, 'UNMAPPED', 'Auto-discovered from timetable PDF; pending verification') "
+                + "VALUES (?, 'UNMAPPED', 'Auto-discovered from timetable PDF; pending confirmation') "
                 + "ON CONFLICT (timetable_faculty_id) DO NOTHING",
             newId);
         createdCount++;

@@ -6,18 +6,25 @@ import type {
 } from "../../lib/types";
 import { ErrorText } from "../../components/ui";
 
-type StatusFilter = "ALL" | "PENDING" | "VERIFIED" | "AMBIGUOUS";
+type StatusFilter =
+  | "ALL"
+  | "PENDING"
+  | "TIMETABLE_CONFIRMED"
+  | "VERIFIED"
+  | "AMBIGUOUS";
 
 export function FacultyDirectory({
   faculty,
   onCreated,
   onUpdated,
   onMapped,
+  onBulkConfirmed,
 }: {
   faculty: FacultyDirectoryEntry[];
   onCreated(person: FacultyDirectoryEntry): void;
   onUpdated?(person: FacultyDirectoryEntry): void;
   onMapped?(removedId: string, target: FacultyDirectoryEntry): void;
+  onBulkConfirmed?(nextFaculty: FacultyDirectoryEntry[]): void;
 }) {
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
@@ -32,10 +39,35 @@ export function FacultyDirectory({
     useState<FacultyResolutionCandidates | null>(null);
   const [resolveUserId, setResolveUserId] = useState("");
   const [resolveNotes, setResolveNotes] = useState("");
+  const [notice, setNotice] = useState("");
   const pageSize = 10;
 
   const pendingCount = useMemo(
     () => faculty.filter((f) => f.verification_status === "PENDING").length,
+    [faculty],
+  );
+  const confirmedCount = useMemo(
+    () =>
+      faculty.filter((f) => f.verification_status === "TIMETABLE_CONFIRMED")
+        .length,
+    [faculty],
+  );
+  const verifiedCount = useMemo(
+    () =>
+      faculty.filter(
+        (f) => !f.verification_status || f.verification_status === "VERIFIED",
+      ).length,
+    [faculty],
+  );
+  const bulkEligibleCount = useMemo(
+    () =>
+      faculty.filter(
+        (f) =>
+          f.verification_status === "PENDING" &&
+          f.mapping_status !== "AMBIGUOUS" &&
+          ((f.discovered_subjects || []).length > 0 ||
+            (f.evidence_sources || []).length > 0),
+      ).length,
     [faculty],
   );
 
@@ -49,8 +81,15 @@ export function FacultyDirectory({
         return false;
       }
       if (
+        statusFilter === "TIMETABLE_CONFIRMED" &&
+        person.verification_status !== "TIMETABLE_CONFIRMED"
+      ) {
+        return false;
+      }
+      if (
         statusFilter === "VERIFIED" &&
-        person.verification_status === "PENDING"
+        person.verification_status !== "VERIFIED" &&
+        Boolean(person.verification_status)
       ) {
         return false;
       }
@@ -60,12 +99,16 @@ export function FacultyDirectory({
       if (!q) return true;
       const subjects = (person.discovered_subjects || []).join(" ").toLowerCase();
       const sections = (person.discovered_sections || []).join(" ").toLowerCase();
+      const evidence = (person.evidence_sources || []).join(" ").toLowerCase();
+      const reason = (person.verification_reason || "").toLowerCase();
       return (
         person.name.toLowerCase().includes(q) ||
         person.id.toLowerCase().includes(q) ||
         (person.initials || "").toLowerCase().includes(q) ||
         subjects.includes(q) ||
-        sections.includes(q)
+        sections.includes(q) ||
+        evidence.includes(q) ||
+        reason.includes(q)
       );
     });
   }, [faculty, search, statusFilter]);
@@ -99,14 +142,38 @@ export function FacultyDirectory({
 
   const verifyOrSave = async (
     id: string,
-    payload: { name?: string; verification_status?: "PENDING" | "VERIFIED" },
+    payload: {
+      name?: string;
+      verification_status?: "PENDING" | "TIMETABLE_CONFIRMED" | "VERIFIED";
+    },
   ) => {
     setBusy(true);
     setError(null);
+    setNotice("");
     try {
       const updated = await api.updateFaculty(id, payload);
       setEditingId(null);
       if (onUpdated) onUpdated(updated);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const bulkConfirm = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice("");
+    try {
+      const res = await api.bulkConfirmFaculty();
+      setNotice(
+        `Confirmed ${res.confirmed_count} unambiguous faculty record(s) as TIMETABLE_CONFIRMED` +
+          (res.skipped_ids.length > 0
+            ? `; ${res.skipped_ids.length} skipped for manual review.`
+            : "."),
+      );
+      if (onBulkConfirmed) onBulkConfirmed(res.faculty);
     } catch (e) {
       setError(e);
     } finally {
@@ -177,12 +244,18 @@ export function FacultyDirectory({
         manage &amp; add teachers
       </summary>
       <p>
-        Faculty records identify timetable teachers without creating login
-        accounts. Auto-discovered teachers start as <strong>PENDING</strong>;
-        verifying them re-runs eligible draft session mappings.
+        Faculty records separate timetable evidence (<strong>PENDING</strong>{" "}
+        &rarr; <strong>TIMETABLE_CONFIRMED</strong>) from institutional
+        verification (<strong>VERIFIED</strong>) and account mapping, without
+        creating login accounts.
       </p>
 
       {!!error && <ErrorText error={error} />}
+      {notice && (
+        <p role="status">
+          <small>{notice}</small>
+        </p>
+      )}
 
       <div
         style={{
@@ -213,11 +286,22 @@ export function FacultyDirectory({
         >
           <option value="ALL">All ({faculty.length})</option>
           <option value="PENDING">Pending ({pendingCount})</option>
-          <option value="VERIFIED">
-            Verified ({faculty.length - pendingCount})
+          <option value="TIMETABLE_CONFIRMED">
+            Timetable confirmed ({confirmedCount})
           </option>
+          <option value="VERIFIED">Verified ({verifiedCount})</option>
           <option value="AMBIGUOUS">Ambiguous</option>
         </select>
+        {bulkEligibleCount > 0 && (
+          <button
+            type="button"
+            className="button button-outline button-small"
+            disabled={busy}
+            onClick={bulkConfirm}
+          >
+            Confirm unambiguous evidence ({bulkEligibleCount})
+          </button>
+        )}
       </div>
 
       {pageItems.length > 0 && (
@@ -228,7 +312,7 @@ export function FacultyDirectory({
                 <th>Name</th>
                 <th>Initials</th>
                 <th>Status</th>
-                <th>Discovered subjects</th>
+                <th>Evidence &amp; subjects</th>
                 <th>Sections</th>
                 <th>Actions</th>
               </tr>
@@ -237,6 +321,8 @@ export function FacultyDirectory({
               {pageItems.map((person) => {
                 const isEditing = editingId === person.id;
                 const isPending = person.verification_status === "PENDING";
+                const isConfirmed =
+                  person.verification_status === "TIMETABLE_CONFIRMED";
                 return (
                   <tr key={person.id}>
                     <td>
@@ -263,13 +349,27 @@ export function FacultyDirectory({
                           ? " · MAPPED"
                           : person.mapping_status === "AMBIGUOUS"
                             ? " · AMBIGUOUS"
-                            : ""}
+                            : " · UNMAPPED"}
                       </span>
+                      {person.verification_reason && (
+                        <div>
+                          <small>{person.verification_reason}</small>
+                        </div>
+                      )}
                     </td>
                     <td>
-                      {(person.discovered_subjects || []).length > 0
-                        ? person.discovered_subjects!.join(", ")
-                        : "—"}
+                      <div>
+                        {(person.discovered_subjects || []).length > 0
+                          ? person.discovered_subjects!.join(", ")
+                          : "—"}
+                      </div>
+                      {(person.evidence_sources || []).length > 0 && (
+                        <div>
+                          <small>
+                            PDF: {person.evidence_sources!.join(", ")}
+                          </small>
+                        </div>
+                      )}
                     </td>
                     <td>
                       {(person.discovered_sections || []).length > 0
@@ -279,6 +379,20 @@ export function FacultyDirectory({
                     <td>
                       <div style={{ display: "flex", gap: "0.35rem", flexWrap: "wrap" }}>
                         {isPending && (
+                          <button
+                            type="button"
+                            className="button button-outline button-small"
+                            disabled={busy}
+                            onClick={() =>
+                              verifyOrSave(person.id, {
+                                verification_status: "TIMETABLE_CONFIRMED",
+                              })
+                            }
+                          >
+                            Confirm evidence
+                          </button>
+                        )}
+                        {(isPending || isConfirmed) && (
                           <button
                             type="button"
                             className="button button-outline button-small"

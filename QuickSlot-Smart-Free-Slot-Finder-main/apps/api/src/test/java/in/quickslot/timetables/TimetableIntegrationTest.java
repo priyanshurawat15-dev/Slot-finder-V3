@@ -1279,12 +1279,37 @@ class TimetableIntegrationTest {
     assertThat(reloaded.get("status")).isEqualTo("DRAFT");
     @SuppressWarnings("unchecked")
     var sessions = (List<ImportData.Session>) reloaded.get("sessions");
-    assertThat(sessions).hasSize(455);
+    assertThat(sessions).hasSize(554);
     assertThat(sessions).allSatisfy(s -> {
       assertThat(s.section()).isNotBlank();
+      assertThat(s.startTime()).isNotBlank();
+      assertThat(s.endTime()).isNotBlank();
+      assertThat(s.subject()).isNotBlank();
       assertThat(s.source().get("course")).isEqualTo("B.Tech C.S.E");
       assertThat(s.source().get("semester")).isEqualTo("V");
     });
+
+    // Verify no duplicate (section, weekday, time, subject) keys after ELECTIVE expansion
+    var uniqueKeys = new java.util.HashSet<String>();
+    for (var s : sessions) {
+      String key = s.section() + "|" + s.weekday() + "|" + s.startTime() + "|" + s.endTime() + "|" + s.subject();
+      assertThat(uniqueKeys.add(key)).as("Duplicate session key: %s", key).isTrue();
+    }
+
+    // Verify expanded ELECTIVE sessions retain distinct subjects, sections, and faculty/venue hints
+    var a1Electives =
+        sessions.stream()
+            .filter(s -> "A1".equals(s.section()) && "ELECTIVE".equals(s.source().get("elective_group")))
+            .toList();
+    assertThat(a1Electives).isNotEmpty();
+    assertThat(a1Electives)
+        .extracting(ImportData.Session::subject)
+        .contains("TCS 584", "TCS 595", "TCS 597E", "TCS 509");
+    assertThat(a1Electives)
+        .allSatisfy(s -> {
+          assertThat(s.source().get("faculty_hint")).isNotNull();
+          assertThat(s.source().get("venue_hint")).isNotNull();
+        });
 
     var a1Tcs504 =
         sessions.stream()
@@ -1671,5 +1696,126 @@ class TimetableIntegrationTest {
     @SuppressWarnings("unchecked")
     var afterSessions = (List<ImportData.Session>) service.detail(draftId, admin).get("sessions");
     assertThat(afterSessions.get(0).facultyIds()).containsExactly("fac-akash-chauhan");
+  }
+
+  @Test
+  void evidenceBasedVerificationSeparatesTimetableConfirmationFromInstitutionalVerification()
+      throws Exception {
+    service.addFaculty("fac-aashish-verified", "Dr. Aashish Garg", admin);
+    service.addFaculty("fac-akash-chauhan", "Mr. Akash Chauhan", admin);
+    jdbc.update(
+        "UPDATE faculty_account_mappings SET status='AMBIGUOUS' WHERE timetable_faculty_id='fac-akash-chauhan'");
+
+    byte[] pdfBytes;
+    try (var doc = new org.apache.pdfbox.pdmodel.PDDocument()) {
+      var font =
+          new org.apache.pdfbox.pdmodel.font.PDType1Font(
+              org.apache.pdfbox.pdmodel.font.Standard14Fonts.FontName.HELVETICA);
+      var page =
+          new org.apache.pdfbox.pdmodel.PDPage(
+              org.apache.pdfbox.pdmodel.common.PDRectangle.A4);
+      doc.addPage(page);
+      try (var cs = new org.apache.pdfbox.pdmodel.PDPageContentStream(doc, page)) {
+        cs.beginText();
+        cs.setFont(font, 10);
+        cs.newLineAtOffset(40, 800);
+        cs.showText("Course Name: B.Tech C.S.E  Semester: VI  Section: B2");
+        cs.endText();
+
+        float left = 40, mid = 120, right = 550;
+        float top = 760, hdrBottom = 730, rowBottom = 680;
+        cs.moveTo(left, top); cs.lineTo(right, top); cs.stroke();
+        cs.moveTo(left, hdrBottom); cs.lineTo(right, hdrBottom); cs.stroke();
+        cs.moveTo(left, rowBottom); cs.lineTo(right, rowBottom); cs.stroke();
+        cs.moveTo(left, top); cs.lineTo(left, rowBottom); cs.stroke();
+        cs.moveTo(mid, top); cs.lineTo(mid, rowBottom); cs.stroke();
+        cs.moveTo(right, top); cs.lineTo(right, rowBottom); cs.stroke();
+
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(50, 742);
+        cs.showText("DAY / TIME");
+        cs.newLineAtOffset(100, 0);
+        cs.showText("09:00 - 10:00");
+        cs.endText();
+
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(50, 702);
+        cs.showText("MON");
+        cs.endText();
+
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(130, 710);
+        cs.showText("TCS 601");
+        cs.endText();
+
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(40, 640);
+        cs.showText("SUBJECT CODE SUBJECT NAME FACULTY NAME");
+        cs.endText();
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(40, 626);
+        cs.showText("TCS 601 Compiler Design Ms. New Teacher");
+        cs.endText();
+        cs.beginText();
+        cs.setFont(font, 9);
+        cs.newLineAtOffset(40, 612);
+        cs.showText("TCS 602 Distributed Systems Dr. Aashish Garg");
+        cs.endText();
+      }
+      var out = new java.io.ByteArrayOutputStream();
+      doc.save(out);
+      pdfBytes = out.toByteArray();
+    }
+
+    Integer usersBefore = jdbc.queryForObject("SELECT count(*) FROM users", Integer.class);
+    service.upload(
+        admin,
+        "custom-sem-vi.pdf",
+        pdfBytes,
+        "BTECH-CSE-VI-EVIDENCE",
+        LocalDate.of(2026, 7, 1),
+        LocalDate.of(2026, 12, 31),
+        List.of());
+
+    // Never creates login accounts
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM users", Integer.class))
+        .isEqualTo(usersBefore);
+
+    var teachers = service.teachers(admin);
+    var newTeacher =
+        teachers.stream()
+            .filter(t -> "Ms. New Teacher".equals(t.get("name")))
+            .findFirst()
+            .orElseThrow();
+    assertThat(newTeacher.get("verification_status")).isEqualTo("PENDING");
+    assertThat(newTeacher.get("mapping_status")).isEqualTo("UNMAPPED");
+    @SuppressWarnings("unchecked")
+    var evidence = (List<String>) newTeacher.get("evidence_sources");
+    assertThat(evidence).contains("custom-sem-vi.pdf");
+
+    // Bulk confirm transitions unambiguous PENDING -> TIMETABLE_CONFIRMED (never VERIFIED)
+    var bulk = service.bulkConfirmEvidence(List.of(), admin);
+    assertThat(bulk.get("confirmed_count")).isEqualTo(1);
+    var confirmed =
+        service.teachers(admin).stream()
+            .filter(t -> newTeacher.get("id").equals(t.get("id")))
+            .findFirst()
+            .orElseThrow();
+    assertThat(confirmed.get("verification_status")).isEqualTo("TIMETABLE_CONFIRMED");
+    assertThat(confirmed.get("mapping_status")).isEqualTo("UNMAPPED");
+    assertThat(confirmed.get("evidence_confirmed_at")).isNotNull();
+    assertThat(confirmed.get("verified_at")).isNull();
+
+    // Institutional verification is an explicit separate step
+    var verified =
+        service.updateFaculty(
+            String.valueOf(newTeacher.get("id")), "Ms. New Teacher", "VERIFIED", admin);
+    assertThat(verified.get("verification_status")).isEqualTo("VERIFIED");
+    assertThat(verified.get("verified_at")).isNotNull();
   }
 }
