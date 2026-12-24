@@ -117,18 +117,6 @@ public final class TimetableAutoMapper {
       }
     }
 
-    Set<String> subjectsUsingInitials = new HashSet<>();
-    for (Session session : extraction.sessions()) {
-      String rawText =
-          session.source() != null && session.source().get("text") != null
-              ? String.valueOf(session.source().get("text"))
-              : "";
-      if (!extractCellInitials(rawText).isEmpty() && session.subject() != null) {
-        String sec = session.section() != null ? session.section().strip() : "";
-        subjectsUsingInitials.add(sec + "|" + session.subject().strip().toUpperCase(Locale.ROOT));
-      }
-    }
-
     List<Session> mappedSessions = new ArrayList<>(extraction.sessions().size());
     Set<String> resolvedSessionIds = new HashSet<>();
 
@@ -159,19 +147,23 @@ public final class TimetableAutoMapper {
         }
       }
 
+      boolean isManual =
+          session.source() != null
+              && (Boolean.TRUE.equals(session.source().get("manual"))
+                  || session.source().get("reviewer_id") != null);
+      List<String> mappedFaculty = session.facultyIds();
+      if (mappedFaculty == null || mappedFaculty.isEmpty()) {
+        mappedFaculty = resolveFaculty(session, rawText, byNormName);
+      } else if (!isManual
+          && mappedFaculty.size() > 1
+          && hasAmbiguousMultiFacultyHint(session, rawText)) {
+        // Clear stale multi-faculty auto-assignments from earlier imports without cell initials
+        mappedFaculty = List.of();
+      }
+
       String section = session.section();
       if ((section == null || section.isBlank()) && session.source() != null && session.source().get("section") != null) {
         section = String.valueOf(session.source().get("section")).strip();
-      }
-      String subjectKey =
-          (section != null ? section.strip() : "")
-              + "|"
-              + (session.subject() != null ? session.subject().strip().toUpperCase(Locale.ROOT) : "");
-      boolean subjectUsesInitials = subjectsUsingInitials.contains(subjectKey);
-
-      List<String> mappedFaculty = session.facultyIds();
-      if (mappedFaculty == null || mappedFaculty.isEmpty()) {
-        mappedFaculty = resolveFaculty(session, rawText, byNormName, subjectUsesInitials);
       }
 
       String group = session.group();
@@ -387,6 +379,16 @@ public final class TimetableAutoMapper {
     return null;
   }
 
+  private static boolean hasAmbiguousMultiFacultyHint(Session session, String rawText) {
+    if (session.source() == null) return false;
+    Object hintObj = session.source().get("faculty_hint");
+    if (hintObj == null) return false;
+    String hint = String.valueOf(hintObj).strip();
+    if (hint.isEmpty()) return false;
+    String[] candidates = hint.split("\\s*/\\s*|\\s*,\\s*|\\s+&\\s+");
+    return candidates.length > 1 && extractCellInitials(rawText).isEmpty();
+  }
+
   private static Set<String> extractCellInitials(String rawText) {
     Set<String> cellInitials = new LinkedHashSet<>();
     if (rawText == null || rawText.isBlank()) return cellInitials;
@@ -404,14 +406,6 @@ public final class TimetableAutoMapper {
       Session session,
       String rawText,
       Map<String, List<FacultyCandidate>> byNormName) {
-    return resolveFaculty(session, rawText, byNormName, true);
-  }
-
-  static List<String> resolveFaculty(
-      Session session,
-      String rawText,
-      Map<String, List<FacultyCandidate>> byNormName,
-      boolean subjectUsesInitials) {
     if (session.source() == null) return List.of();
     Object hintObj = session.source().get("faculty_hint");
     if (hintObj == null) return List.of();
@@ -437,8 +431,8 @@ public final class TimetableAutoMapper {
     }
 
     if (filteredNames.isEmpty()) return List.of();
-    if (candidates.length > 1 && cellInitials.isEmpty() && subjectUsesInitials) {
-      return List.of(); // Multiple faculty where this subject uses initials, but cell is missing initials: keep unresolved
+    if (candidates.length > 1 && cellInitials.isEmpty()) {
+      return List.of(); // Multiple faculty without cell initials discriminator: leave unresolved for admin review
     }
     if (cellInitials.size() == 1 && filteredNames.size() > 1) {
       return List.of(); // Multiple candidates share the same initials: ambiguous, do not guess

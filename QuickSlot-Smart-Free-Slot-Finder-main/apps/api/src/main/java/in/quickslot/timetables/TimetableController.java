@@ -40,7 +40,7 @@ public class TimetableController {
 
   public record BulkConfirmInput(List<String> facultyIds) {}
 
-  public record PublishInput(Integer expectedRevision) {}
+  public record PublishInput(Integer expectedRevision, Boolean acknowledgeIncompleteFaculty) {}
 
   @GetMapping
   public Object list(HttpServletRequest request) {
@@ -167,7 +167,11 @@ public class TimetableController {
     var user = auth.admin(request);
     if (payload.expectedRevision() == null || payload.expectedRevision() < 0)
       throw new ApiException(422, "Provide expected_revision");
-    return service.publish(id, payload.expectedRevision(), user);
+    return service.publish(
+        id,
+        payload.expectedRevision(),
+        Boolean.TRUE.equals(payload.acknowledgeIncompleteFaculty()),
+        user);
   }
 
   @GetMapping("/{id}/source")

@@ -200,7 +200,7 @@ class Phase7TimetableAutoMappingTest {
 
     assertThat(resolvedRooms).isEqualTo(mapped.sessions().size());
     assertThat(unresolvedRooms).isZero();
-    assertThat(resolvedFaculty).isGreaterThan(80);
+    assertThat(resolvedFaculty).isGreaterThan(50);
     assertThat(withSection).isEqualTo(mapped.sessions().size());
     assertThat(dupCount).isZero();
     assertThat(mapped.sessions()).allSatisfy(s -> {

@@ -1818,4 +1818,194 @@ class TimetableIntegrationTest {
     assertThat(verified.get("verification_status")).isEqualTo("VERIFIED");
     assertThat(verified.get("verified_at")).isNotNull();
   }
+
+  @Test
+  void reviewAllowsCombinedMultiSectionAndAdjacentSessionsButRejectsDuplicatesAndClashes()
+      throws Exception {
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-224','224','LT','Main',120)");
+    service.addFaculty("fac-himanshu", "Mr. Himanshu Namdev", admin);
+    service.addFaculty("fac-aashish", "Dr. Aashish Garg", admin);
+
+    String draftId = draft("BTECH-CSE-REVIEW-VALIDATION", LocalDate.of(2026, 7, 1), LocalDate.of(2026, 12, 31));
+
+    // 1. Combined multi-section class (A1 + A2 in r-224 at 11:05-12:00) + adjacent slot (10:10-11:05) -> valid
+    var a1Adjacent =
+        new ImportData.Session(
+            0, "10:10", "11:05", "r-224", "TCS 502", List.of("fac-aashish"), "A1", null, Map.of());
+    var a1Combined =
+        new ImportData.Session(
+            0, "11:05", "12:00", "r-224", "TCS 504", List.of("fac-himanshu"), "A1", null, Map.of());
+    var a2Combined =
+        new ImportData.Session(
+            0, "11:05", "12:00", "r-224", "TCS 504", List.of("fac-himanshu"), "A2", null, Map.of());
+
+    var reviewed =
+        service.review(
+            draftId,
+            new TimetableService.Review(
+                0, List.of(a1Adjacent, a1Combined, a2Combined), List.of("r-224"), true),
+            admin);
+    assertThat(reviewed.get("status")).isEqualTo("REVIEWED");
+
+    // 2. Duplicate session in the same section -> 422
+    var dupA1 =
+        new ImportData.Session(
+            0, "11:05", "12:00", "r-224", "TCS 504", List.of("fac-himanshu"), "A1", null, Map.of());
+    assertThatThrownBy(
+            () ->
+                service.review(
+                    draftId,
+                    new TimetableService.Review(1, List.of(a1Combined, dupA1), List.of("r-224"), true),
+                    admin))
+        .isInstanceOf(ApiException.class)
+        .satisfies(
+            ex -> {
+              var apiEx = (ApiException) ex;
+              assertThat(apiEx.status()).isEqualTo(422);
+              assertThat(apiEx.getMessage()).contains("Duplicate timetable session");
+            });
+
+    // 3. Genuine overlapping clash in the same room (different subject) -> 422
+    var clashing =
+        new ImportData.Session(
+            0, "11:30", "12:25", "r-224", "TCS 503", List.of("fac-aashish"), "B1", null, Map.of());
+    assertThatThrownBy(
+            () ->
+                service.review(
+                    draftId,
+                    new TimetableService.Review(
+                        1, List.of(a1Combined, clashing), List.of("r-224"), true),
+                    admin))
+        .isInstanceOf(ApiException.class)
+        .satisfies(
+            ex -> {
+              var apiEx = (ApiException) ex;
+              assertThat(apiEx.status()).isEqualTo(422);
+              assertThat(apiEx.getMessage()).contains("Sessions overlap in one room");
+            });
+
+    // 4. Parallel electives in the same section (different subjects, rooms, teachers) -> valid
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-114','114','CLASSROOM','Main',60)");
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-115','115','CLASSROOM','Main',60)");
+    var elec584 =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-114", "TCS 584", List.of("fac-himanshu"), "A1", null,
+            Map.of("elective_group", "ELECTIVE"));
+    var elec595 =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-115", "TCS 595", List.of("fac-aashish"), "A1", null,
+            Map.of("elective_group", "ELECTIVE"));
+    var elecReviewed =
+        service.review(
+            draftId,
+            new TimetableService.Review(
+                1, List.of(elec584, elec595), List.of("r-114", "r-115"), true),
+            admin);
+    assertThat(elecReviewed.get("status")).isEqualTo("REVIEWED");
+
+    // 5. Ordinary overlapping classes in same section (non-elective) -> 422
+    var ordinaryCore =
+        new ImportData.Session(
+            0, "12:00", "12:55", "r-115", "TCS 502", List.of("fac-aashish"), "A1", null, Map.of());
+    assertThatThrownBy(
+            () ->
+                service.review(
+                    draftId,
+                    new TimetableService.Review(
+                        2, List.of(elec584, ordinaryCore), List.of("r-114", "r-115"), true),
+                    admin))
+        .isInstanceOf(ApiException.class)
+        .satisfies(
+            ex -> {
+              var apiEx = (ApiException) ex;
+              assertThat(apiEx.status()).isEqualTo(422);
+              assertThat(apiEx.getMessage()).contains("Section 'A1' is scheduled for overlapping classes");
+            });
+  }
+
+  @Test
+  void remapClearsStaleSlashFacultyClashOnExistingDraftWithoutAffectingManualAssignments()
+      throws Exception {
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-302a','302-A','LAB','Main',40)");
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-002a','002-A','LAB','Main',40)");
+    service.addFaculty("fac-tashi", "Ms. Tashi Negi", admin);
+    service.addFaculty("fac-manika", "Ms. Manika Manwal", admin);
+    service.addFaculty("fac-rachit-rawat", "Mr. Rachit Rawat", admin);
+
+    String draftId =
+        draft("BTECH-CSE-STALE-FACULTY", LocalDate.of(2026, 7, 1), LocalDate.of(2026, 12, 31));
+    var sA1 =
+        new ImportData.Session(
+            "s-a1", 1, "14:10", "16:00", "r-302a", "PCS 502",
+            List.of("fac-tashi", "fac-rachit-rawat"), "A1", null,
+            Map.of("text", "PCS 502\n302-A (LAB)", "faculty_hint", "Ms. Tashi Negi / Mr. Rachit Rawat"));
+    var sC1 =
+        new ImportData.Session(
+            "s-c1", 1, "14:10", "16:00", "r-002a", "PCS 502",
+            List.of("fac-manika", "fac-rachit-rawat"), "C1", null,
+            Map.of("text", "PCS 502\n002-A (LAB)", "faculty_hint", "Ms. Manika Manwal / Mr. Rachit Rawat"));
+
+    jdbc.update(
+        "UPDATE timetable_revisions SET sessions=?::jsonb WHERE id=?",
+        json.writeValueAsString(List.of(sA1, sC1)),
+        draftId);
+
+    var remapped = service.remapRevision(draftId, admin);
+    @SuppressWarnings("unchecked")
+    var sessions = (List<ImportData.Session>) remapped.get("sessions");
+    assertThat(sessions).hasSize(2);
+    assertThat(sessions).allSatisfy(s -> assertThat(s.facultyIds()).isEmpty());
+  }
+
+  @Test
+  void reviewAndPublishSupportUnresolvedFacultyWithExplicitAcknowledgementAndWarnTeacherLookup()
+      throws Exception {
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-106','106','LT','Main',120)");
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity) VALUES ('r-302a','302-A','LAB','Main',40)");
+    service.addFaculty("fac-aashish", "Dr. Aashish Garg", admin);
+    service.addFaculty("fac-aayush", "Mr. Aayush Kumar", admin);
+
+    var from = LocalDate.of(2026, 7, 1);
+    var until = LocalDate.of(2026, 12, 31);
+    String draftId = draft("BTECH-CSE-INCOMPLETE-FAC", from, until);
+
+    var resolved =
+        new ImportData.Session(
+            "s-res", 0, "10:10", "11:05", "r-106", "TCS 502", List.of("fac-aashish"), "A1", null, Map.of());
+    var unresolved =
+        new ImportData.Session(
+            "s-unres", 0, "14:10", "16:00", "r-302a", "CEC", List.of(), "A1", "G1",
+            Map.of("faculty_hint", "Dr. Aashish Garg / Mr. Aayush Kumar"));
+
+    var reviewed =
+        service.review(
+            draftId,
+            new TimetableService.Review(0, List.of(resolved, unresolved), List.of("r-106", "r-302a"), true),
+            admin);
+    assertThat(reviewed.get("status")).isEqualTo("REVIEWED");
+    @SuppressWarnings("unchecked")
+    var issues = (List<ImportData.Issue>) reviewed.get("issues");
+    assertThat(issues).hasSize(1);
+    assertThat(issues.get(0).code()).isEqualTo("UNRESOLVED_FACULTY");
+    @SuppressWarnings("unchecked")
+    var reviewedSessions = (List<ImportData.Session>) reviewed.get("sessions");
+    assertThat(reviewedSessions.get(1).source().get("faculty_hint"))
+        .isEqualTo("Dr. Aashish Garg / Mr. Aayush Kumar");
+
+    // Publishing without explicit incomplete-faculty acknowledgement is rejected (409)
+    assertThatThrownBy(() -> service.publish(draftId, 1, admin))
+        .isInstanceOf(ApiException.class)
+        .satisfies(ex -> assertThat(((ApiException) ex).status()).isEqualTo(409));
+
+    // Publishing with explicit acknowledgement succeeds
+    var published = service.publish(draftId, 1, true, admin);
+    assertThat(published.get("status")).isEqualTo("PUBLISHED");
+
+    // Teacher Lookup warns about incomplete coverage
+    LocalDate monday = LocalDate.of(2026, 7, 13);
+    var schedule = service.teacherSchedule("fac-aashish", monday, admin);
+    assertThat(schedule.get("incomplete_faculty_coverage")).isEqualTo(true);
+    assertThat(schedule.get("unassigned_hint_sessions")).isEqualTo(1);
+    assertThat(String.valueOf(schedule.get("notice"))).contains("Incomplete timetable coverage");
+  }
 }

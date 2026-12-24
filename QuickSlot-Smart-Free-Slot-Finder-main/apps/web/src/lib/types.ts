@@ -255,6 +255,8 @@ export interface TeacherScheduleResult {
   day_name?: string;
   day_of_week?: number;
   notice: string;
+  incomplete_faculty_coverage?: boolean;
+  unassigned_hint_sessions?: number;
   sessions: {
     start_time: string;
     end_time: string;
