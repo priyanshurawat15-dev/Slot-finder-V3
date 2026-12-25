@@ -6,7 +6,7 @@ import type { Availability, PeriodPreset, Room } from "../lib/types";
 import { campusToday, displayDate, time } from "../lib/format";
 import { Empty, ErrorText, Loading, Notice } from "../components/ui";
 import { RoomDirectory } from "../features/availability/RoomDirectory";
-import { HourSlotSelect } from "../components/HourSlotSelect";
+import { HourSlotSelect, STANDARD_PERIOD_PRESETS } from "../components/HourSlotSelect";
 import { SelectField } from "../components/SelectField";
 import { canRequest, useAuth } from "../lib/auth";
 
@@ -32,14 +32,7 @@ function sanitizeBoolean(raw: string | null): boolean {
   return lower === "true" || lower === "1";
 }
 
-const DEFAULT_PERIOD_PRESETS: PeriodPreset[] = [
-  { label: "P1", start_time: "08:00", end_time: "08:55" },
-  { label: "P2", start_time: "08:55", end_time: "09:50" },
-  { label: "P3", start_time: "10:10", end_time: "11:05" },
-  { label: "P4", start_time: "11:05", end_time: "12:00" },
-  { label: "Lab", start_time: "14:10", end_time: "16:00" },
-  { label: "Eve", start_time: "16:00", end_time: "17:50" },
-];
+const DEFAULT_PERIOD_PRESETS: PeriodPreset[] = STANDARD_PERIOD_PRESETS;
 
 export function Finder() {
   const { user } = useAuth();

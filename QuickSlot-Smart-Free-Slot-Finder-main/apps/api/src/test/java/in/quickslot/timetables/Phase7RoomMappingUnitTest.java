@@ -395,4 +395,31 @@ class Phase7RoomMappingUnitTest {
     assertThat(remapped.sessions().get(1).facultyIds()).containsExactly("fac-tashi", "fac-rachit");
     assertThat(remapped.sessions().get(2).facultyIds()).containsExactly("fac-nk");
   }
+
+  @Test
+  void standardPeriodPresetsMatchGehuP1ThroughP10AndExcludeBreaks() {
+    var lookup =
+        new in.quickslot.availability.TimetableLookup() {
+          @Override
+          public List<in.quickslot.availability.BusyInterval> busy(
+              String roomId, java.time.LocalDate date) {
+            return List.of();
+          }
+
+          @Override
+          public boolean covered(String roomId, java.time.LocalDate date) {
+            return false;
+          }
+        };
+    var presets = lookup.periodPresets(java.time.LocalDate.of(2026, 7, 13));
+    assertThat(presets).hasSize(10);
+    assertThat(presets.get(0)).isEqualTo(new in.quickslot.availability.TimetableLookup.PeriodPreset("P1", "08:00", "08:55"));
+    assertThat(presets.get(1)).isEqualTo(new in.quickslot.availability.TimetableLookup.PeriodPreset("P2", "08:55", "09:50"));
+    assertThat(presets.get(2)).isEqualTo(new in.quickslot.availability.TimetableLookup.PeriodPreset("P3", "10:10", "11:05"));
+    assertThat(presets.get(6)).isEqualTo(new in.quickslot.availability.TimetableLookup.PeriodPreset("P7", "14:10", "15:05"));
+    assertThat(presets.get(9)).isEqualTo(new in.quickslot.availability.TimetableLookup.PeriodPreset("P10", "16:55", "17:50"));
+    // Break windows 09:50-10:10 and 13:50-14:10 are preserved
+    assertThat(presets)
+        .noneMatch(p -> "09:50".equals(p.startTime()) || "13:50".equals(p.startTime()));
+  }
 }

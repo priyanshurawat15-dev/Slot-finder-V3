@@ -912,34 +912,7 @@ public class TimetableService implements TimetableLookup {
 
   @Override
   public List<PeriodPreset> periodPresets(LocalDate date) {
-    var windows = new java.util.TreeSet<String>();
-    for (var revision : active(date)) {
-      for (var entry : revision.sessions()) {
-        if (entry.startTime() != null && entry.endTime() != null) {
-          windows.add(entry.startTime() + "-" + entry.endTime());
-        }
-      }
-    }
-    if (windows.isEmpty()) {
-      return TimetableLookup.super.periodPresets(date);
-    }
-    List<PeriodPreset> presets = new ArrayList<>();
-    int periodNum = 1;
-    int blockNum = 1;
-    for (String w : windows) {
-      String[] parts = w.split("-");
-      if (parts.length != 2) continue;
-      long minutes = java.time.Duration.between(LocalTime.parse(parts[0]), LocalTime.parse(parts[1])).toMinutes();
-      String label;
-      if (minutes <= 65) {
-        label = "P" + periodNum++;
-      } else {
-        label = blockNum == 1 ? "Lab" : "Block " + blockNum;
-        blockNum++;
-      }
-      presets.add(new PeriodPreset(label, parts[0], parts[1]));
-    }
-    return presets.isEmpty() ? TimetableLookup.super.periodPresets(date) : List.copyOf(presets);
+    return TimetableLookup.super.periodPresets(date);
   }
 
   @Override

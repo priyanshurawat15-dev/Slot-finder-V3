@@ -2018,11 +2018,11 @@ class TimetableIntegrationTest {
     var until = LocalDate.of(2026, 12, 31);
     String draftId = draft("BTECH-CSE-PRESETS", from, until);
 
-    var p1 = new ImportData.Session("p1", 0, "08:00", "08:55", "r-preset-301", "XCS 501", List.of("fac-p1"), "A1", null, Map.of());
-    var p2 = new ImportData.Session("p2", 0, "08:55", "09:50", "r-preset-301", "TCS 502", List.of("fac-p1"), "A1", null, Map.of());
-    var lab = new ImportData.Session("lab", 0, "14:10", "16:00", "r-preset-301", "PCS 502", List.of("fac-p1"), "A1", null, Map.of());
+    // Multi-period lab spanning P1+P2 (08:00-09:50) + afternoon lab (14:10-16:00)
+    var morningLab = new ImportData.Session("p12", 0, "08:00", "09:50", "r-preset-301", "PCS 501", List.of("fac-p1"), "A1", null, Map.of());
+    var afternoonLab = new ImportData.Session("lab", 0, "14:10", "16:00", "r-preset-301", "PCS 502", List.of("fac-p1"), "A1", null, Map.of());
 
-    service.review(draftId, new TimetableService.Review(0, List.of(p1, p2, lab), List.of("r-preset-301"), true), admin);
+    service.review(draftId, new TimetableService.Review(0, List.of(morningLab, afternoonLab), List.of("r-preset-301"), true), admin);
     service.publish(draftId, 1, admin);
 
     LocalDate monday = LocalDate.of(2026, 7, 13);
@@ -2032,15 +2032,33 @@ class TimetableIntegrationTest {
             in.quickslot.availability.TimetableLookup.PeriodPreset::label,
             in.quickslot.availability.TimetableLookup.PeriodPreset::startTime,
             in.quickslot.availability.TimetableLookup.PeriodPreset::endTime)
-        .contains(
+        .containsExactly(
             tuple("P1", "08:00", "08:55"),
             tuple("P2", "08:55", "09:50"),
-            tuple("Lab", "14:10", "16:00"));
+            tuple("P3", "10:10", "11:05"),
+            tuple("P4", "11:05", "12:00"),
+            tuple("P5", "12:00", "12:55"),
+            tuple("P6", "12:55", "13:50"),
+            tuple("P7", "14:10", "15:05"),
+            tuple("P8", "15:05", "16:00"),
+            tuple("P9", "16:00", "16:55"),
+            tuple("P10", "16:55", "17:50"));
 
+    // P1 (08:00-08:55), P2 (08:55-09:50), and custom overlap (09:00-09:30) are all OCCUPIED by 08:00-09:50
     mvc.perform(get("/api/availability?date=2026-07-13&start_time=08:00&end_time=08:55"))
         .andExpect(status().isOk())
+        .andExpect(jsonPath("$.period_presets.length()").value(10))
         .andExpect(jsonPath("$.period_presets[0].label").value("P1"))
-        .andExpect(jsonPath("$.period_presets[0].start_time").value("08:00"))
-        .andExpect(jsonPath("$.period_presets[0].end_time").value("08:55"));
+        .andExpect(jsonPath("$.rooms[?(@.id=='r-preset-301')].state").value(org.hamcrest.Matchers.contains("OCCUPIED")));
+    mvc.perform(get("/api/availability?date=2026-07-13&start_time=08:55&end_time=09:50"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.rooms[?(@.id=='r-preset-301')].state").value(org.hamcrest.Matchers.contains("OCCUPIED")));
+    mvc.perform(get("/api/availability?date=2026-07-13&start_time=09:00&end_time=09:30"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.rooms[?(@.id=='r-preset-301')].state").value(org.hamcrest.Matchers.contains("OCCUPIED")));
+    // P3 (10:10-11:05) after break is AVAILABLE
+    mvc.perform(get("/api/availability?date=2026-07-13&start_time=10:10&end_time=11:05"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.rooms[?(@.id=='r-preset-301')].state").value(org.hamcrest.Matchers.contains("AVAILABLE")));
   }
 }
