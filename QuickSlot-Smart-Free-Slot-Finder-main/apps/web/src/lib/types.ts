@@ -50,9 +50,16 @@ export interface AvailableRoom extends Room {
   busy_intervals: BusyInterval[];
 }
 
+export interface PeriodPreset {
+  label: string;
+  start_time: string;
+  end_time: string;
+}
+
 export interface Availability {
   date: string;
   rooms: AvailableRoom[];
+  period_presets?: PeriodPreset[];
   coverage_notice: string;
 }
 

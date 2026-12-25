@@ -34,8 +34,8 @@ public class AvailabilityController {
       @RequestParam(value = "min_capacity", required = false) Integer minCapacity,
       @RequestParam(value = "has_projector", required = false) Boolean hasProjector,
       @RequestParam(value = "has_ac", required = false) Boolean hasAc) {
-    LocalTime startTime = start != null ? start : LocalTime.of(9, 0);
-    LocalTime endTime = end != null ? end : LocalTime.of(10, 0);
+    LocalTime startTime = start != null ? start : LocalTime.of(8, 0);
+    LocalTime endTime = end != null ? end : LocalTime.of(8, 55);
     AvailabilityService.validateWindow(startTime, endTime);
 
     var filteredRooms = rooms.allRooms().stream().filter(r -> {
@@ -53,6 +53,8 @@ public class AvailabilityController {
         date,
         "rooms",
         filteredRooms.stream().map(r -> availability.room(r, date, startTime, endTime)).toList(),
+        "period_presets",
+        availability.periodPresets(date),
         "coverage_notice",
         AvailabilityService.NOTICE);
   }

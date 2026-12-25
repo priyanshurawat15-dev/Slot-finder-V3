@@ -2008,4 +2008,39 @@ class TimetableIntegrationTest {
     assertThat(schedule.get("unassigned_hint_sessions")).isEqualTo(1);
     assertThat(String.valueOf(schedule.get("notice"))).contains("Incomplete timetable coverage");
   }
+
+  @Test
+  void periodPresetsReflectActivePublishedTimetableTimingsAndAvailability() throws Exception {
+    jdbc.update("INSERT INTO rooms(id,code,kind,building,capacity,verified) VALUES ('r-preset-301','301-P','CLASSROOM','Main',60,true)");
+    service.addFaculty("fac-p1", "Dr. P1 Faculty", admin);
+
+    var from = LocalDate.of(2026, 7, 1);
+    var until = LocalDate.of(2026, 12, 31);
+    String draftId = draft("BTECH-CSE-PRESETS", from, until);
+
+    var p1 = new ImportData.Session("p1", 0, "08:00", "08:55", "r-preset-301", "XCS 501", List.of("fac-p1"), "A1", null, Map.of());
+    var p2 = new ImportData.Session("p2", 0, "08:55", "09:50", "r-preset-301", "TCS 502", List.of("fac-p1"), "A1", null, Map.of());
+    var lab = new ImportData.Session("lab", 0, "14:10", "16:00", "r-preset-301", "PCS 502", List.of("fac-p1"), "A1", null, Map.of());
+
+    service.review(draftId, new TimetableService.Review(0, List.of(p1, p2, lab), List.of("r-preset-301"), true), admin);
+    service.publish(draftId, 1, admin);
+
+    LocalDate monday = LocalDate.of(2026, 7, 13);
+    var presets = service.periodPresets(monday);
+    assertThat(presets)
+        .extracting(
+            in.quickslot.availability.TimetableLookup.PeriodPreset::label,
+            in.quickslot.availability.TimetableLookup.PeriodPreset::startTime,
+            in.quickslot.availability.TimetableLookup.PeriodPreset::endTime)
+        .contains(
+            tuple("P1", "08:00", "08:55"),
+            tuple("P2", "08:55", "09:50"),
+            tuple("Lab", "14:10", "16:00"));
+
+    mvc.perform(get("/api/availability?date=2026-07-13&start_time=08:00&end_time=08:55"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.period_presets[0].label").value("P1"))
+        .andExpect(jsonPath("$.period_presets[0].start_time").value("08:00"))
+        .andExpect(jsonPath("$.period_presets[0].end_time").value("08:55"));
+  }
 }
