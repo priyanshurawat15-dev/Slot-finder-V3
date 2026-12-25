@@ -181,6 +181,24 @@ public class AvailabilityService {
     return lookup != null && lookup.isFacultyBusy(facultyId, date, start, end);
   }
 
+  public List<TimetableLookup.PeriodPreset> periodPresets(LocalDate date) {
+    var lookup = timetables.getIfAvailable();
+    if (lookup != null) {
+      return lookup.periodPresets(date);
+    }
+    return new TimetableLookup() {
+      @Override
+      public List<BusyInterval> busy(String roomId, LocalDate d) {
+        return List.of();
+      }
+
+      @Override
+      public boolean covered(String roomId, LocalDate d) {
+        return false;
+      }
+    }.periodPresets(date);
+  }
+
   public boolean isDatabaseHealthy() {
     try {
       Integer result = jdbc.queryForObject("SELECT 1", Integer.class);

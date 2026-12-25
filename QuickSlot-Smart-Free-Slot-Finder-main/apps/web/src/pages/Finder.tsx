@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ArrowUpRight, Clock3, Search } from "lucide-react";
 import { api } from "../lib/api";
-import type { Availability, Room } from "../lib/types";
+import type { Availability, PeriodPreset, Room } from "../lib/types";
 import { campusToday, displayDate, time } from "../lib/format";
 import { Empty, ErrorText, Loading, Notice } from "../components/ui";
 import { RoomDirectory } from "../features/availability/RoomDirectory";
@@ -32,14 +32,23 @@ function sanitizeBoolean(raw: string | null): boolean {
   return lower === "true" || lower === "1";
 }
 
+const DEFAULT_PERIOD_PRESETS: PeriodPreset[] = [
+  { label: "P1", start_time: "08:00", end_time: "08:55" },
+  { label: "P2", start_time: "08:55", end_time: "09:50" },
+  { label: "P3", start_time: "10:10", end_time: "11:05" },
+  { label: "P4", start_time: "11:05", end_time: "12:00" },
+  { label: "Lab", start_time: "14:10", end_time: "16:00" },
+  { label: "Eve", start_time: "16:00", end_time: "17:50" },
+];
+
 export function Finder() {
   const { user } = useAuth();
   const [params, setParams] = useSearchParams();
 
   // Helper to extract sanitized values from search params
   const urlDate = params.get("date") || campusToday();
-  const urlStart = params.get("start_time") || "10:00";
-  const urlEnd = params.get("end_time") || "11:00";
+  const urlStart = params.get("start_time") || "08:00";
+  const urlEnd = params.get("end_time") || "08:55";
   const urlKind = params.get("kind") || "";
   const urlBuilding = params.get("building") || "";
   const urlFloor = params.get("floor") || "";
@@ -286,12 +295,13 @@ export function Finder() {
             <HourSlotSelect
               start={start}
               end={end}
+              presets={data?.period_presets || DEFAULT_PERIOD_PRESETS}
               onChange={(from, until) => {
                 setStart(from);
                 setEnd(until);
               }}
             />
-            {/* Standard Period Presets */}
+            {/* Dynamic / Standard Period Presets */}
             <div>
               <span
                 style={{
@@ -305,22 +315,18 @@ export function Finder() {
                 Period presets (Timetable)
               </span>
               <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
-                {[
-                  { label: "P1", from: "09:00", to: "10:00" },
-                  { label: "P2", from: "10:00", to: "11:00" },
-                  { label: "P3", from: "11:15", to: "12:15" },
-                  { label: "P4", from: "12:15", to: "13:15" },
-                  { label: "Lab", from: "14:00", to: "16:00" },
-                  { label: "Eve", from: "16:00", to: "18:00" },
-                ].map((p) => (
+                {(data?.period_presets?.length
+                  ? data.period_presets
+                  : DEFAULT_PERIOD_PRESETS
+                ).map((p) => (
                   <button
-                    key={p.label}
+                    key={`${p.label}-${p.start_time}-${p.end_time}`}
                     type="button"
                     onClick={() => {
-                      setStart(p.from);
-                      setEnd(p.to);
+                      setStart(p.start_time);
+                      setEnd(p.end_time);
                       updateParams(
-                        { start_time: p.from, end_time: p.to },
+                        { start_time: p.start_time, end_time: p.end_time },
                         false,
                       );
                     }}
@@ -329,21 +335,21 @@ export function Finder() {
                       fontSize: "11px",
                       borderRadius: "4px",
                       border:
-                        start === p.from && end === p.to
+                        start === p.start_time && end === p.end_time
                           ? "1px solid var(--accent)"
                           : "1px solid var(--line)",
                       background:
-                        start === p.from && end === p.to
+                        start === p.start_time && end === p.end_time
                           ? "var(--accent-soft)"
                           : "var(--paper)",
                       color:
-                        start === p.from && end === p.to
+                        start === p.start_time && end === p.end_time
                           ? "var(--accent)"
                           : "var(--ink)",
                       fontWeight: 600,
                       cursor: "pointer",
                     }}
-                    title={`${p.label}: ${p.from} - ${p.to}`}
+                    title={`${p.label}: ${p.start_time} - ${p.end_time}`}
                   >
                     {p.label}
                   </button>
